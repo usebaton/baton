@@ -1,0 +1,38 @@
+{
+  "name": "@charlie-chen/baton",
+  "version": "0.0.0",
+  "description": "Pass a coding task between Claude Code and Codex without dropping the baton.",
+  "keywords": ["claude-code", "codex", "handoff", "session", "cli", "agent"],
+  "license": "MIT",
+  "author": "Charlie Chen <charlie@fortyfive.ai>",
+  "type": "module",
+  "engines": { "node": ">=20.11" },
+  "bin": {
+    "baton": "bin/baton.js",
+    "bt": "bin/baton.js"
+  },
+  "files": ["bin", "dist", "README.md", "LICENSE"],
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "biome check src test",
+    "fix": "biome check --write src test",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.10.2",
+    "@vitest/coverage-v8": "^2.1.8",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
