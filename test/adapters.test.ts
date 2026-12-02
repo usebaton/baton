@@ -1,0 +1,392 @@
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
+import { CodexAdapter } from '../src/adapters/codex.js';
+import type { Raw } from '../src/model/event.js';
+import {
+  cAssistant,
+  cCall,
+  cCompaction,
+  cResult,
+  cThinking,
+  cUser,
+  CWD,
+  jsonl,
+  xCall,
+  xEvent,
+  xMessage,
+  xMeta,
+  xOutput,
+  xReasoning,
+} from './fixtures/native.js';
+
+let root: string;
+let claude: ClaudeAdapter;
+let codex: CodexAdapter;
+
+const claudeDir = (cwd = CWD) => path.join(root, 'claude', 'projects', encodeCwd(cwd));
+const codexDir = () => path.join(root, 'codex', 'sessions', '2026', '12', '02');
+
+async function putClaude(sessionId: string, records: readonly unknown[], cwd = CWD): Promise<string> {
+  const dir = claudeDir(cwd);
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  await fs.writeFile(file, jsonl(records));
+  return file;
+}
+
+async function putCodex(sessionId: string, records: readonly unknown[]): Promise<string> {
+  const dir = codexDir();
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `rollout-2026-12-02T10-00-00-${sessionId}.jsonl`);
+  await fs.writeFile(file, jsonl(records));
+  return file;
+}
+
+/** Everything an adapter yields for a whole file. */
+async function all(adapter: ClaudeAdapter | CodexAdapter, cwd: string, sessionId: string) {
+  const s = await adapter.find(cwd, sessionId);
+  expect(s, `${sessionId} should be findable`).not.toBeNull();
+  const out: Raw[] = [];
+  const res = await adapter.read(s!, 0, (r) => void out.push(r));
+  return { events: out, ...res, session: s! };
+}
+
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(tmpdir(), 'baton-adapters-'));
+  claude = new ClaudeAdapter({ configDir: path.join(root, 'claude') });
+  codex = new CodexAdapter({ home: path.join(root, 'codex') });
+});
+
+afterEach(async () => {
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+describe('the Claude cwd encoding', () => {
+  it('matches what Claude actually writes', () => {
+    expect(encodeCwd('/Users/masterchen/dreamlake-workspace')).toBe('-Users-masterchen-dreamlake-workspace');
+    expect(encodeCwd('/Users/me/PycharmProjects/test/rpc')).toBe('-Users-me-PycharmProjects-test-rpc');
+  });
+
+  it('is ambiguous, so a candidate file is believed only after its own cwd agrees', async () => {
+    // `/proj/app` and `/proj-app` both encode to `-proj-app`, and both tools write into
+    // the same directory. Trusting the directory name hands one project's sessions to
+    // another project — including, in a monorepo, a sibling with different credentials.
+    expect(encodeCwd('/proj/app')).toBe(encodeCwd('/proj-app'));
+    await putClaude('mine', [cUser('ours', { cwd: '/proj/app' })], '/proj/app');
+    await putClaude('theirs', [cUser('not ours', { cwd: '/proj-app' })], '/proj/app');
+
+    expect((await claude.list('/proj/app')).map((s) => s.sessionId)).toEqual(['mine']);
+    expect(await claude.find('/proj/app', 'theirs')).toBeNull();
+  });
+});
+
+describe('reading a Claude session', () => {
+  it('normalizes each kind of record', async () => {
+    await putClaude('s1', [
+      cUser('fix the lock', { uuid: 'u1' }),
+      cThinking('the heartbeat shares the event loop', { uuid: 'u2', parentUuid: 'u1' }),
+      cAssistant('looking at store.ts', { uuid: 'u3', parentUuid: 'u2' }),
+      cCall('Bash', { command: 'npm test' }, 'call-1', { uuid: 'u4', parentUuid: 'u3' }),
+      cResult('call-1', '12 passed', { uuid: 'u5', parentUuid: 'u4' }),
+    ]);
+    const { events } = await all(claude, CWD, 's1');
+    expect(events.map((e) => e.kind)).toEqual(['user', 'thinking', 'agent', 'call', 'result']);
+    expect(events[0]).toMatchObject({ kind: 'user', text: 'fix the lock' });
+    expect(events[3]).toMatchObject({ kind: 'call', callId: 'call-1', name: 'Bash' });
+    expect(events[4]).toMatchObject({ kind: 'result', callId: 'call-1', output: '12 passed', failed: false });
+  });
+
+  it('leaves a subagent’s conversation out of the run', async () => {
+    // One Task call can hold hundreds of turns you never saw. Importing them hands the
+    // next tool an unrelated agent's whole history as though it were the task.
+    await putClaude('s1', [
+      cUser('main thread', { uuid: 'u1' }),
+      cUser('subagent asked something', { uuid: 'u2', sidechain: true }),
+      cAssistant('subagent answered', { uuid: 'u3', sidechain: true }),
+      cAssistant('main thread reply', { uuid: 'u4', parentUuid: 'u1' }),
+    ]);
+    const { events } = await all(claude, CWD, 's1');
+    expect(events.map((e) => ('text' in e ? e.text : ''))).toEqual(['main thread', 'main thread reply']);
+  });
+
+  it('leaves injected context out, because it is not something you said', async () => {
+    await putClaude('s1', [
+      cUser('<system-reminder>skills available</system-reminder>', { uuid: 'u1', meta: true }),
+      cUser('what I actually typed', { uuid: 'u2' }),
+    ]);
+    const { events } = await all(claude, CWD, 's1');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ text: 'what I actually typed' });
+  });
+
+  it('keeps the compaction summary and accounts for what the tool threw away', async () => {
+    await putClaude('s1', [
+      cUser('start', { uuid: 'u1' }),
+      ...cCompaction('we decided to key runs on sessions; the mtime lock is out', { uuid: 'u2', parentUuid: 'u1' }),
+      cUser('carry on', { uuid: 'u3' }),
+    ]);
+    const { events, dropped } = await all(claude, CWD, 's1');
+    expect(events.map((e) => e.kind)).toEqual(['user', 'compaction', 'user']);
+    expect(events[1]).toMatchObject({ kind: 'compaction', text: expect.stringContaining('key runs on sessions') });
+    // The measured figures from a real session: this one lost 984,197 tokens, and no
+    // amount of reading the file brings them back.
+    expect(dropped).toBe(1_000_879 - 16_682);
+  });
+
+  it('turns an editing tool call into a file change, because its input names the file', async () => {
+    await putClaude('s1', [
+      cCall('Write', { file_path: '/proj/app/new.ts', content: 'x' }, 'c1', { uuid: 'u1' }),
+      cCall('Edit', { file_path: '/proj/app/old.ts', old_string: 'a', new_string: 'b' }, 'c2', { uuid: 'u2' }),
+      cCall('Bash', { command: 'rm -rf /proj/app/gone.ts' }, 'c3', { uuid: 'u3' }),
+    ]);
+    const { events } = await all(claude, CWD, 's1');
+    const edits = events.filter((e) => e.kind === 'edit');
+    expect(edits).toEqual([
+      expect.objectContaining({ path: '/proj/app/new.ts', op: 'add' }),
+      expect.objectContaining({ path: '/proj/app/old.ts', op: 'update' }),
+    ]);
+    // The Bash call is not mined for paths. Guessing file changes out of shell text is
+    // what produces a handoff that lies about what was touched.
+  });
+
+  it('marks a failed tool result as failed', async () => {
+    await putClaude('s1', [cResult('c1', 'ENOENT', { uuid: 'u1', error: true })]);
+    const { events } = await all(claude, CWD, 's1');
+    expect(events[0]).toMatchObject({ kind: 'result', failed: true });
+  });
+
+  it('reads only what is new, from the offset it returned', async () => {
+    const file = await putClaude('s1', [cUser('one', { uuid: 'u1' })]);
+    const first = await all(claude, CWD, 's1');
+    expect(first.events).toHaveLength(1);
+
+    await fs.appendFile(file, jsonl([cUser('two', { uuid: 'u2', parentUuid: 'u1' })]));
+    const s = (await claude.find(CWD, 's1'))!;
+    const more: Raw[] = [];
+    const { offset } = await claude.read(s, first.offset, (r) => void more.push(r));
+    expect(more.map((e) => ('text' in e ? e.text : ''))).toEqual(['two']);
+    expect(offset).toBe((await fs.stat(file)).size);
+  });
+
+  it('skips a record it cannot parse rather than abandoning the import', async () => {
+    const file = await putClaude('s1', [cUser('before', { uuid: 'u1' })]);
+    await fs.appendFile(file, '{ half written\n');
+    await fs.appendFile(file, jsonl([cUser('after', { uuid: 'u2' })]));
+    const { events } = await all(claude, CWD, 's1');
+    expect(events.map((e) => ('text' in e ? e.text : ''))).toEqual(['before', 'after']);
+  });
+
+  it('ignores a session file that is empty', async () => {
+    await putClaude('s1', []);
+    expect(await claude.list(CWD)).toEqual([]);
+  });
+});
+
+describe('writing into a Claude session', () => {
+  it('appends to the session you already have, chaining from its last record', async () => {
+    const file = await putClaude('s1', [cUser('one', { uuid: 'u1' }), cAssistant('two', { uuid: 'u2', parentUuid: 'u1' })]);
+    const s = (await claude.find(CWD, 's1'))!;
+    const { from, to } = await claude.append(s, '## Carried over\nthe plan', { cwd: CWD, gitBranch: 'main' });
+
+    expect(from).toBe(s.size);
+    expect(to).toBe((await fs.stat(file)).size);
+    const lines = (await fs.readFile(file, 'utf8')).trim().split('\n');
+    const added = JSON.parse(lines.at(-1)!) as { parentUuid: string; sessionId: string; message: { content: string } };
+    // Chained, not orphaned: an appended record with a null parent starts a second chain,
+    // and a resumed session then shows only one of them.
+    expect(added.parentUuid).toBe('u2');
+    expect(added.sessionId).toBe('s1');
+    expect(added.message.content).toContain('the plan');
+    // Same session id — this is a continuation, not an eleventh session for one task.
+    expect(lines).toHaveLength(3);
+  });
+
+  it('chains across a compaction, where Claude itself leaves the parent null', async () => {
+    await putClaude('s1', [
+      cUser('one', { uuid: 'u1' }),
+      ...cCompaction('summary', { uuid: 'u9', parentUuid: 'u1' }),
+    ]);
+    const s = (await claude.find(CWD, 's1'))!;
+    await claude.append(s, 'next', { cwd: CWD });
+    const lines = (await fs.readFile(s.path, 'utf8')).trim().split('\n');
+    expect((JSON.parse(lines.at(-1)!) as { parentUuid: string }).parentUuid).toBe('u9');
+  });
+
+  it('does not read its own handoff back in as a turn you typed', async () => {
+    // Without the sentinel the document becomes a user turn, the next document quotes it,
+    // and after a few round trips most of the run is baton quoting itself.
+    const s0 = await claude.create('## Carried over\nthe goal', [], { cwd: CWD });
+    const first = await all(claude, CWD, s0.sessionId);
+    expect(first.events).toEqual([]);
+
+    await claude.append(first.session, '## Carried over\nagain', { cwd: CWD });
+    const second = await all(claude, CWD, s0.sessionId);
+    expect(second.events).toEqual([]);
+  });
+
+  it('creates a session Claude can place, with the conversation tail as plain turns', async () => {
+    const s = await claude.create(
+      '## Carried over\nthe goal',
+      [
+        { kind: 'user', text: 'do the thing', at: '2026-12-02T10:00:00.000Z', leg: 'l1' },
+        { kind: 'agent', text: 'done', at: '2026-12-02T10:01:00.000Z', leg: 'l1' },
+        { kind: 'thinking', text: 'private', at: '2026-12-02T10:02:00.000Z', leg: 'l1' },
+      ],
+      { cwd: CWD, gitBranch: 'main' },
+    );
+    expect(await claude.find(CWD, s.sessionId)).not.toBeNull();
+
+    const records = (await fs.readFile(s.path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { type: string; parentUuid: string | null; uuid: string });
+    expect(records.map((r) => r.type)).toEqual(['user', 'user', 'assistant']);
+    expect(records[0]!.parentUuid).toBeNull();
+    // A well-formed chain. A broken one is not a cosmetic problem: a session whose chain
+    // breaks is read only up to the break, so most of the handoff silently disappears.
+    expect(records[1]!.parentUuid).toBe(records[0]!.uuid);
+    expect(records[2]!.parentUuid).toBe(records[1]!.uuid);
+    expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
+  });
+
+  it('names the command that resumes it', async () => {
+    const s = await claude.create('doc', [], { cwd: CWD });
+    expect(claude.resumeCommand(s)).toEqual({ bin: 'claude', args: ['--resume', s.sessionId] });
+  });
+});
+
+describe('reading a Codex session', () => {
+  it('reads response_item records and ignores the event_msg copies of them', async () => {
+    await putCodex('x1', [
+      xMeta('x1'),
+      xMessage('user', 'fix the lock', 1),
+      xEvent(2),
+      xMessage('assistant', 'looking', 3),
+      xEvent(4),
+    ]);
+    const { events } = await all(codex, CWD, 'x1');
+    // Two turns, not four. Codex writes the same content twice, in two record types.
+    expect(events.map((e) => ('text' in e ? e.text : ''))).toEqual(['fix the lock', 'looking']);
+  });
+
+  it('leaves the developer channel out, because it is Codex’s configuration', async () => {
+    await putCodex('x1', [
+      xMeta('x1'),
+      xMessage('developer', 'You are Codex, running in a sandbox. Tools: …', 1),
+      xMessage('user', 'what I typed', 2),
+    ]);
+    const { events } = await all(codex, CWD, 'x1');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: 'user', text: 'what I typed' });
+  });
+
+  it('yields nothing for reasoning, which is opaque', async () => {
+    await putCodex('x1', [xMeta('x1'), xReasoning(1)]);
+    const { events } = await all(codex, CWD, 'x1');
+    expect(events).toEqual([]);
+  });
+
+  it('pairs a tool call with its output and notices a failure', async () => {
+    await putCodex('x1', [
+      xMeta('x1'),
+      xCall('exec', 'const r = await sh("npm test")', 'c1', 1),
+      xOutput('c1', 'exit code 1\n3 failing', 2),
+    ]);
+    const { events } = await all(codex, CWD, 'x1');
+    expect(events[0]).toMatchObject({ kind: 'call', callId: 'c1', name: 'exec' });
+    expect(events[1]).toMatchObject({ kind: 'result', callId: 'c1', failed: true });
+  });
+
+  it('does not invent a file change from a tool input that merely mentions apply_patch', async () => {
+    // Measured on the local corpus: `apply_patch` appears in 3 of 57 exec inputs, and in
+    // all 3 it is a mention inside source code, not a patch. A rule that scans tool text
+    // for `*** Update File:` was wrong every single time it fired.
+    await putCodex('x1', [
+      xMeta('x1'),
+      xCall(
+        'exec',
+        'const text = ALL_TOOLS.filter(x => x.includes("apply_patch"))\n// *** Update File: README.md\n',
+        'c1',
+        1,
+      ),
+    ]);
+    const { events } = await all(codex, CWD, 'x1');
+    expect(events.filter((e) => e.kind === 'edit')).toEqual([]);
+  });
+
+  it('places a session by the cwd inside the file, not by its path', async () => {
+    await putCodex('x1', [xMeta('x1', CWD), xMessage('user', 'ours', 1)]);
+    await putCodex('x2', [xMeta('x2', '/somewhere/else'), xMessage('user', 'theirs', 1)]);
+    expect((await codex.list(CWD)).map((s) => s.sessionId)).toEqual(['x1']);
+    expect(await codex.find(CWD, 'x2')).toBeNull();
+  });
+
+  it('ignores a rollout with no session_meta', async () => {
+    await putCodex('x1', [xMessage('user', 'orphan', 1)]);
+    expect(await codex.list(CWD)).toEqual([]);
+  });
+
+  it('reads only what is new', async () => {
+    const file = await putCodex('x1', [xMeta('x1'), xMessage('user', 'one', 1)]);
+    const first = await all(codex, CWD, 'x1');
+    await fs.appendFile(file, jsonl([xMessage('user', 'two', 2)]));
+    const more: Raw[] = [];
+    await codex.read((await codex.find(CWD, 'x1'))!, first.offset, (r) => void more.push(r));
+    expect(more.map((e) => ('text' in e ? e.text : ''))).toEqual(['two']);
+  });
+});
+
+describe('writing into a Codex session', () => {
+  it('appends with the next ordinal, so nothing shares a position', async () => {
+    const file = await putCodex('x1', [xMeta('x1'), xMessage('user', 'one', 1), xMessage('assistant', 'two', 7)]);
+    const s = (await codex.find(CWD, 'x1'))!;
+    const { from, to } = await codex.append(s, '## Carried over\nthe plan', { cwd: CWD });
+
+    expect(from).toBe(s.size);
+    expect(to).toBe((await fs.stat(file)).size);
+    const added = JSON.parse((await fs.readFile(file, 'utf8')).trim().split('\n').at(-1)!) as {
+      ordinal: number;
+      payload: { role: string; content: { text: string }[] };
+    };
+    expect(added.ordinal).toBe(8);
+    expect(added.payload.role).toBe('user');
+    expect(added.payload.content[0]!.text).toContain('the plan');
+  });
+
+  it('does not read its own handoff back in', async () => {
+    const s = await codex.create('## Carried over\nthe goal', [], { cwd: CWD });
+    expect((await all(codex, CWD, s.sessionId)).events).toEqual([]);
+    await codex.append((await codex.find(CWD, s.sessionId))!, 'again', { cwd: CWD });
+    expect((await all(codex, CWD, s.sessionId)).events).toEqual([]);
+  });
+
+  it('creates a rollout with the session_meta Codex needs to place it', async () => {
+    const s = await codex.create(
+      'doc',
+      [
+        { kind: 'user', text: 'do it', at: '2026-12-02T10:00:00.000Z', leg: 'l1' },
+        { kind: 'agent', text: 'did', at: '2026-12-02T10:01:00.000Z', leg: 'l1' },
+      ],
+      { cwd: CWD },
+    );
+    const records = (await fs.readFile(s.path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: { cwd?: string; role?: string } });
+
+    expect(records[0]!.type).toBe('session_meta');
+    expect(records[0]!.payload.cwd).toBe(CWD);
+    expect(records.map((r) => r.ordinal)).toEqual([0, 1, 2, 3]);
+    expect(records.slice(1).map((r) => r.payload.role)).toEqual(['user', 'user', 'assistant']);
+    expect(await codex.find(CWD, s.sessionId)).not.toBeNull();
+    expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
+  });
+
+  it('names the command that resumes it', async () => {
+    const s = await codex.create('doc', [], { cwd: CWD });
+    expect(codex.resumeCommand(s)).toEqual({ bin: 'codex', args: ['resume', s.sessionId] });
+  });
+});

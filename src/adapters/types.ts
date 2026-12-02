@@ -1,0 +1,89 @@
+import type { Event, Raw, Tool } from '../model/event.js';
+
+/** A native session file belonging to one tool. */
+export interface Session {
+  tool: Tool;
+  /** The tool's own id, which is what its own `--resume` takes. */
+  sessionId: string;
+  path: string;
+  startedAt: string;
+  updatedAt: string;
+  size: number;
+}
+
+export interface WriteContext {
+  cwd: string;
+  gitBranch?: string | undefined;
+}
+
+export interface ReadResult {
+  /** Byte offset past the last complete record read. Persist this, not the file size. */
+  offset: number;
+  /**
+   * Tokens the tool has permanently dropped from this session to its own compaction.
+   *
+   * Real number from a real session on the machine this was written on: one compaction
+   * went from 1,000,879 tokens to 16,682. That history is not in the file any more and
+   * cannot be recovered from it — which is the entire argument for keeping a ledger
+   * instead of trusting that the native file still holds the task.
+   */
+  dropped: number;
+}
+
+/**
+ * How baton hands a run to a tool.
+ *
+ * `continue` appends to the session the tool already has, so `claude --resume <same id>`
+ * picks up exactly where it left off with the other tool's turns folded in. This is the
+ * normal path and the only one that scales: a copy-per-handoff of a 157 MB session is
+ * 1.5 GB after ten handoffs, and gives you ten session ids for one piece of work.
+ *
+ * `fresh` writes a new session. Needed the first time a run reaches a tool, and available
+ * on request when you would rather leave the existing session untouched.
+ */
+export type HandoffMode = 'continue' | 'fresh';
+
+export interface Adapter {
+  readonly tool: Tool;
+  /** Whether the tool's own binary is on PATH, for launching and for diagnostics. */
+  available(): Promise<boolean>;
+
+  /** Sessions this tool has for `cwd`, most recently touched first. */
+  list(cwd: string, limit?: number): Promise<Session[]>;
+  find(cwd: string, sessionId: string): Promise<Session | null>;
+
+  /** Stream records added since byte `from`, normalizing each into baton's vocabulary. */
+  read(session: Session, from: number, visit: (r: Raw) => void | Promise<void>): Promise<ReadResult>;
+
+  /**
+   * Append the handoff to an existing session, in that tool's own format.
+   *
+   * Returns the byte range written, so it is recorded and can be undone, and so the next
+   * import of this session skips what baton itself put there.
+   */
+  append(session: Session, doc: string, ctx: WriteContext): Promise<{ from: number; to: number }>;
+
+  /** Write a new session carrying `doc`, and optionally a tail of the conversation. */
+  create(doc: string, tail: readonly Event[], ctx: WriteContext): Promise<Session>;
+
+  /** What to run to pick the session back up. */
+  resumeCommand(session: Session): { bin: string; args: string[] };
+}
+
+/**
+ * First line of anything baton writes into a native session.
+ *
+ * Two jobs. It keeps the next import from reading baton's own handoff back in as if you
+ * had typed it, which would compound the document into itself on every round trip. And it
+ * is visible in the transcript, so when you scroll back it is obvious where the handoff
+ * was and which tool the turns above it came from.
+ *
+ * Deliberately not a new JSON field. An unknown key in a tool's own session format is a
+ * bet that the tool parses leniently, and losing that bet corrupts the session you were
+ * trying to preserve.
+ */
+export const MARK = '<!-- baton:carried -->';
+
+export function isCarried(text: string): boolean {
+  return text.trimStart().startsWith(MARK);
+}
