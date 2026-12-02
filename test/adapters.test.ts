@@ -455,6 +455,38 @@ describe('writing into a Codex session', () => {
     expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
   });
 
+  it('writes no message id, because the API rejects one it did not issue', async () => {
+    // Found by resuming a baton-written rollout for real. Every message in a rollout
+    // Codex wrote itself carries an id, which makes it look required; those ids came
+    // back from the API. A fabricated one is replayed as a user-supplied input item id
+    // and the request fails with 400 unsupported_parameter — "This request does not
+    // support user-supplied input item IDs." The session loads, shows the right workdir
+    // and session id, and then dies on the first turn.
+    const created = await codex.create('doc', [{ kind: 'user', text: 'hi', at: '2026-12-02T10:00:00Z', leg: 'l' }], {
+      cwd: CWD,
+    });
+    const file = await putCodex('x1', [xMeta('x1'), xMessage('user', 'one', 1)]);
+    await codex.append((await codex.find(CWD, 'x1'))!, 'doc', { cwd: CWD });
+
+    const items = async (p: string) =>
+      (await fs.readFile(p, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { type: string; payload: Record<string, unknown> })
+        .filter((l) => l.type === 'response_item');
+
+    // Everything in a session baton created is baton's.
+    const mine = await items(created.path);
+    expect(mine.length).toBeGreaterThan(0);
+    for (const item of mine) expect(item.payload).not.toHaveProperty('id');
+
+    // In a session Codex wrote, only the record baton appended. The fixture's own
+    // records carry an id because real Codex records do, and that is correct.
+    const appended = (await items(file)).at(-1)!;
+    expect(appended.payload).not.toHaveProperty('id');
+    expect(appended.payload.role).toBe('user');
+  });
+
   it('names the command that resumes it', async () => {
     const s = await codex.create('doc', [], { cwd: CWD });
     expect(codex.resumeCommand(s)).toEqual({ bin: 'codex', args: ['resume', s.sessionId] });

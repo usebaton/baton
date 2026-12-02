@@ -209,6 +209,28 @@ async function refreshFacts(ctx: Context, run: Run, dropped: number): Promise<vo
   await ctx.store.appendLedger(run, derive(facts, editedFiles(events)));
 }
 
+/**
+ * Advance a leg past bytes baton itself caused the tool to write.
+ *
+ * The interrogation sends a prompt into the session being left, and that tool records it
+ * — and the answer to it — as ordinary turns of the conversation. Imported, the handoff
+ * questionnaire becomes something you said and the JSON answer becomes something the
+ * agent said. Measured: the next run's title came out as "You are handing this task to a
+ * different coding agent that cannot see th".
+ *
+ * The byte offset is exact, so this needs no heuristic about what the text looks like.
+ * The sentinel on the carried document solves the same problem for the other direction,
+ * where there is no offset to hold on to.
+ */
+export async function skipPast(ctx: Context, runId: string, session: Session): Promise<void> {
+  const now = await ctx.adapters[session.tool].find(ctx.cwd, session.sessionId);
+  if (!now) return;
+  await ctx.store.withRun(runId, async (run) => {
+    const leg = run.legs.find((l) => l.tool === session.tool && l.sessionId === session.sessionId);
+    if (leg && now.size > leg.importedTo) leg.importedTo = now.size;
+  });
+}
+
 // ------------------------------------------------------------------ handoff
 
 export interface Handoff {

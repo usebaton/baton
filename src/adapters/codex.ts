@@ -263,6 +263,21 @@ export class CodexAdapter implements Adapter {
   }
 }
 
+/**
+ * A message record, with no `id`.
+ *
+ * Every message in a rollout Codex wrote itself carries one, which makes it look
+ * required. It is not: those ids were issued by the API and written down afterwards.
+ * Fabricating one makes Codex replay it as a user-supplied input item id, and the API
+ * rejects the whole request:
+ *
+ *   400 unsupported_parameter — "This request does not support user-supplied input
+ *   item IDs." (param: input)
+ *
+ * Which means the session loads, shows the right workdir and the right session id, and
+ * then fails on the first turn. Found by resuming a baton-written rollout for real;
+ * nothing short of that would have caught it.
+ */
 function messageLine(text: string, ordinal: number, role: 'user' | 'assistant' = 'user') {
   return {
     type: 'response_item',
@@ -271,7 +286,6 @@ function messageLine(text: string, ordinal: number, role: 'user' | 'assistant' =
     payload: {
       type: 'message',
       role,
-      id: `msg_${randomUUID().replace(/-/g, '')}`,
       content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
     },
   };

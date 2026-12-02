@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
 import { doctor, prune } from '../src/doctor.js';
-import { AlreadyThere, type Context, handTo, pick, recent, sync } from '../src/engine.js';
+import { AlreadyThere, type Context, handTo, pick, recent, skipPast, sync } from '../src/engine.js';
 import { Policy } from '../src/redact/policy.js';
 import { Store } from '../src/store/store.js';
 import { cUser, jsonl, xMessage, xMeta } from './fixtures/native.js';
@@ -143,6 +143,46 @@ describe('handing over', () => {
     await seed('c1');
     const run = (await sync(ctx))!.run;
     expect((await recent(ctx, run, 10)).map((e) => ('text' in e ? e.text : ''))).toEqual(['do the thing']);
+  });
+});
+
+describe('skipping past what baton caused the tool to write', () => {
+  it('advances the leg past the interrogation, so the questionnaire is not imported', async () => {
+    // Measured: `claude --resume <id> -p <prompt>` records the prompt AND the answer as
+    // ordinary turns. Without this the next run's title came out as "You are handing
+    // this task to a different coding agent that cannot see th".
+    const file = await seed('c1', 'the real first thing I said');
+    const first = (await sync(ctx))!;
+    expect(first.run.title).toBe('the real first thing I said');
+
+    await fs.appendFile(
+      file,
+      jsonl([
+        cUser('You are handing this task to a different coding agent…', { cwd, sessionId: 'c1', uuid: 'q1' }),
+        cUser('{"tried":["something"]}', { cwd, sessionId: 'c1', uuid: 'a1' }),
+      ]),
+    );
+    await skipPast(ctx, first.run.id, first.session);
+
+    const again = (await sync(ctx))!;
+    expect(again.added).toBe(0);
+    const texts = (await ctx.store.tailEvents(again.run, 50)).map((e) => ('text' in e ? e.text : ''));
+    expect(texts).toEqual(['the real first thing I said']);
+  });
+
+  it('does nothing when the session is gone, rather than failing the handoff', async () => {
+    await seed('c1');
+    const first = (await sync(ctx))!;
+    await fs.rm(path.join(claudeDir(), 'c1.jsonl'));
+    await expect(skipPast(ctx, first.run.id, first.session)).resolves.toBeUndefined();
+  });
+
+  it('never moves an import mark backwards', async () => {
+    await seed('c1');
+    const first = (await sync(ctx))!;
+    const before = (await ctx.store.load(first.run.id))!.legs[0]!.importedTo;
+    await skipPast(ctx, first.run.id, first.session);
+    expect((await ctx.store.load(first.run.id))!.legs[0]!.importedTo).toBe(before);
   });
 });
 

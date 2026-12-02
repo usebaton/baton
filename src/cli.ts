@@ -10,6 +10,7 @@ import {
   defaultContext,
   handTo,
   recent,
+  skipPast,
   survey,
   sync,
 } from './engine.js';
@@ -273,6 +274,10 @@ export async function main(argv: readonly string[]): Promise<void> {
           if (await adapter.available()) {
             note(dim(`baton: asking ${first.session.tool} what it knows that the code does not say…`));
             const asked = await interrogate(adapter, first.session);
+            // Whatever happened, the tool has now recorded the question — and any
+            // answer — as turns of its own conversation. Skip past them before the
+            // handoff imports again, or the questionnaire becomes something you said.
+            await skipPast(ctx, first.run.id, first.session);
             if ('answer' in asked) {
               answers = toEntries(asked.answer, first.session.tool, `${first.session.tool}:${first.session.sessionId}`);
               note(dim(`baton: ${answers.length} entries added to the ledger`));
