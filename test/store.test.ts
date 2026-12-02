@@ -4,15 +4,15 @@ import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Raw } from '../src/model/event.js';
-import type { Leg } from '../src/model/run.js';
 import { bucket, clip } from '../src/model/event.js';
+import type { Leg } from '../src/model/run.js';
 import { Busy, withLock } from '../src/store/lock.js';
 import {
+  FILE_MODE,
   appendPrivate,
   atomicWrite,
   createOnce,
   eachLine,
-  FILE_MODE,
   looseModes,
   mkdirPrivate,
   repairModes,
@@ -66,7 +66,12 @@ describe('file modes', () => {
     try {
       const deep = path.join(root, 'home', 'runs', 'abc', 'inner');
       await mkdirPrivate(deep, path.join(root, 'home'));
-      for (const d of [path.join(root, 'home'), path.join(root, 'home', 'runs'), path.join(root, 'home', 'runs', 'abc'), deep]) {
+      for (const d of [
+        path.join(root, 'home'),
+        path.join(root, 'home', 'runs'),
+        path.join(root, 'home', 'runs', 'abc'),
+        deep,
+      ]) {
         expect(await mode(d), d).toBe(0o700);
       }
     } finally {
@@ -154,7 +159,7 @@ describe('eachLine', () => {
 describe('tailLines', () => {
   it('reads the end of a file without reading the rest of it', async () => {
     const f = path.join(root, 'big.jsonl');
-    await fs.writeFile(f, Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    await fs.writeFile(f, `${Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n')}\n`);
     const tail = await tailLines(f, 3, 1024);
     expect(tail).toEqual(['line 4997', 'line 4998', 'line 4999']);
   });
@@ -241,7 +246,7 @@ describe('the lock', () => {
     try {
       await expect(withLock(store.root, 'r1', async () => 'no')).rejects.toThrow(Busy);
     } finally {
-      delete process.env.BATON_LOCK_TIMEOUT_MS;
+      process.env.BATON_LOCK_TIMEOUT_MS = undefined;
     }
   });
 

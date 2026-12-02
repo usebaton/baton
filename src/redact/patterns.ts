@@ -51,7 +51,8 @@ const STRUCTURED = new Set(['TodoWrite', 'update_plan', 'ExitPlanMode']);
 const skipStructured = (w: Where) => w.toolName !== undefined && STRUCTURED.has(w.toolName);
 
 /** Key names whose value is a secret by declaration. */
-const SECRET_KEY = 'pass(?:word|wd)?|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|access[_-]?key|client[_-]?secret|bearer|session[_-]?key|encryption[_-]?key|signing[_-]?key';
+const SECRET_KEY =
+  'pass(?:word|wd)?|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|access[_-]?key|client[_-]?secret|bearer|session[_-]?key|encryption[_-]?key|signing[_-]?key';
 
 /** The words that, standing alone in a key, mean the value is a secret. */
 const SECRET_WORDS = new Set([
@@ -241,7 +242,8 @@ export function looksBenign(s: string): boolean {
  * detectors use applies here too — without it `signing_key_rotation_handler: <long name>`
  * and every other identifier containing five letters of "key" lands in the entropy test.
  */
-export const VALUE_POSITION = /(?:^|[\s+\-,;({["'])([A-Za-z_][A-Za-z0-9_.-]{0,60})\s*["']?\s*[=:]\s*["']?([^\s"'`,;&|)}\]]{24,})/gm;
+export const VALUE_POSITION =
+  /(?:^|[\s+\-,;({["'])([A-Za-z_][A-Za-z0-9_.-]{0,60})\s*["']?\s*[=:]\s*["']?([^\s"'`,;&|)}\]]{24,})/gm;
 
 /** SECRET_KEY stays in use for the doc: it is the vocabulary the word list above encodes. */
 export const SECRET_KEY_PATTERN = SECRET_KEY;

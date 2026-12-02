@@ -66,8 +66,17 @@ export interface Adapter {
   /** Write a new session carrying `doc`, and optionally a tail of the conversation. */
   create(doc: string, tail: readonly Event[], ctx: WriteContext): Promise<Session>;
 
-  /** What to run to pick the session back up. */
+  /** What to run to pick the session back up, interactively. */
   resumeCommand(session: Session): { bin: string; args: string[] };
+
+  /**
+   * What to run to ask this session one question and read the answer.
+   *
+   * The prompt goes on stdin rather than in argv. Partly because a handoff prompt is long
+   * enough to hit argument limits, and partly because anything in argv is visible to every
+   * other process on the machine via the process list.
+   */
+  askCommand(session: Session): { bin: string; args: string[] };
 }
 
 /**

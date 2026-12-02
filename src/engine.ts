@@ -1,0 +1,324 @@
+import { ClaudeAdapter } from './adapters/claude.js';
+import { CodexAdapter } from './adapters/codex.js';
+import type { Adapter, Session } from './adapters/types.js';
+import { collectChecks } from './handoff/checks.js';
+import { type Git, gitInfo } from './handoff/git.js';
+import { derive, editedFiles, latestCompaction } from './ledger/derive.js';
+import { DOC_MAX, TAIL_TURNS, renderDoc, renderTranscript } from './ledger/render.js';
+import type { Event, Raw, Tool } from './model/event.js';
+import type { LedgerEntry } from './model/ledger.js';
+import { type Leg, type Run, legFor, ownSessions } from './model/run.js';
+import { runKey } from './redact/key.js';
+import { type Policy, loadPolicy } from './redact/policy.js';
+import { appendReceipt } from './redact/receipt.js';
+import { type Hit, type Redactor, passthrough, redactorFor } from './redact/redact.js';
+import { Store } from './store/store.js';
+
+export interface Context {
+  cwd: string;
+  store: Store;
+  adapters: Record<Tool, Adapter>;
+  policy: Policy;
+}
+
+export function defaultContext(cwd = process.cwd()): Context {
+  return {
+    cwd,
+    store: new Store(),
+    adapters: { claude: new ClaudeAdapter(), codex: new CodexAdapter() },
+    policy: loadPolicy(),
+  };
+}
+
+export const TOOLS: readonly Tool[] = ['claude', 'codex'];
+
+// ------------------------------------------------------------------ survey
+
+export interface Row {
+  session: Session;
+  /** The run this session belongs to, or null if baton has never seen it. */
+  run: Run | null;
+  /** The most recently touched session across both tools: what a bare command acts on. */
+  active: boolean;
+}
+
+/**
+ * Every session either tool has for this directory, with the run each belongs to.
+ *
+ * Session-level rather than directory-level because several terminals in one repository is
+ * how the work actually happens. A directory-level view has to pick one of them and is
+ * wrong for every other terminal you have open.
+ */
+export async function survey(ctx: Context): Promise<Row[]> {
+  const sessions: Session[] = [];
+  for (const tool of TOOLS) sessions.push(...(await ctx.adapters[tool].list(ctx.cwd)));
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const rows: Row[] = [];
+  for (const [i, session] of sessions.entries()) {
+    rows.push({ session, run: await ctx.store.forSession(ctx.cwd, session.tool, session.sessionId), active: i === 0 });
+  }
+  return rows;
+}
+
+/** The session a bare command acts on: the one named, else the one most recently touched. */
+export async function pick(ctx: Context, want?: { tool?: Tool; session?: string }): Promise<Session | null> {
+  if (want?.session) {
+    for (const tool of want.tool ? [want.tool] : TOOLS) {
+      const s = await ctx.adapters[tool].find(ctx.cwd, want.session);
+      if (s) return s;
+    }
+    throw new Error(`no session ${want.session} for ${ctx.cwd}`);
+  }
+  const rows = await survey(ctx);
+  const of = want?.tool ? rows.filter((r) => r.session.tool === want.tool) : rows;
+  return of[0]?.session ?? null;
+}
+
+// ------------------------------------------------------------------ import
+
+export interface SyncResult {
+  run: Run;
+  session: Session;
+  /** Events added by this import. */
+  added: number;
+  /** Whether the run was created by this call. */
+  created: boolean;
+  redacted: Hit[];
+  /** Tools whose sessions this run holds more than one of. */
+  mixed: { tool: Tool; sessions: number }[];
+}
+
+async function redactorFor_(ctx: Context, run: Run): Promise<Redactor> {
+  if (!ctx.policy.enabled) return passthrough();
+  return redactorFor(await runKey(ctx.store.dir(run.id), ctx.store.root), ctx.policy);
+}
+
+/**
+ * Bring a session's run up to date.
+ *
+ * Only this session and the legs the run already tracks are read. Another session's newest
+ * turns belong to whatever run *it* is part of, and pulling them in is the merge this
+ * whole design exists to prevent.
+ */
+export async function sync(ctx: Context, want?: { tool?: Tool; session?: string }): Promise<SyncResult | null> {
+  const session = await pick(ctx, want);
+  if (!session) return null;
+
+  let run = await ctx.store.forSession(ctx.cwd, session.tool, session.sessionId);
+  const created = run === null;
+  if (!run) run = await ctx.store.create(ctx.cwd, await titleFor(ctx, session));
+
+  const out = await ctx.store.withRun(run.id, async (r) => {
+    const redactor = await redactorFor_(ctx, r);
+    let added = 0;
+    const dropped: number[] = [];
+
+    for (const target of legsToRead(r, session)) {
+      const adapter = ctx.adapters[target.tool];
+      const found = target.leg ? await adapter.find(ctx.cwd, target.leg.sessionId) : session;
+      if (!found) continue;
+
+      const batch: Raw[] = [];
+      const flush = async () => {
+        if (batch.length === 0) return;
+        await ctx.store.appendEvents(r, legId(found), batch.splice(0));
+      };
+      const { offset, dropped: lost } = await adapter.read(found, target.leg?.importedTo ?? 0, async (raw) => {
+        const { out: clean } = redactor.event(raw);
+        batch.push(clean);
+        added++;
+        // Bounded memory on a first import of a very large session.
+        if (batch.length >= 500) await flush();
+      });
+      await flush();
+      dropped.push(lost);
+
+      if (target.leg) {
+        target.leg.importedTo = offset;
+        target.leg.path = found.path;
+      } else {
+        r.legs.push({
+          tool: found.tool,
+          sessionId: found.sessionId,
+          path: found.path,
+          startedAt: found.startedAt,
+          importedTo: offset,
+          eventStart: r.committed.events - added,
+        });
+      }
+    }
+
+    // The receipt records what was removed from events already written, so it goes to the
+    // store directly rather than waiting on anything else.
+    await appendReceipt(ctx.store.dir(r.id), redactor.hits());
+    await refreshFacts(ctx, r, Math.max(0, ...dropped));
+    return { added, redacted: redactor.hits() };
+  });
+
+  const fresh = (await ctx.store.load(run.id))!;
+  return {
+    run: fresh,
+    session,
+    added: out.added,
+    created,
+    redacted: out.redacted,
+    mixed: [...ownSessions(fresh).entries()]
+      .filter(([, ids]) => ids.length > 1)
+      .map(([tool, ids]) => ({ tool, sessions: ids.length })),
+  };
+}
+
+function legId(s: Session): string {
+  return `${s.tool}:${s.sessionId}`;
+}
+
+/** The session in hand, plus every leg the run already tracks. Nothing else. */
+function legsToRead(run: Run, session: Session): { tool: Tool; leg?: Leg }[] {
+  const known = run.legs.find((l) => l.tool === session.tool && l.sessionId === session.sessionId);
+  const out: { tool: Tool; leg?: Leg }[] = known ? [{ tool: session.tool, leg: known }] : [{ tool: session.tool }];
+  for (const leg of run.legs) {
+    if (leg === known) continue;
+    out.push({ tool: leg.tool, leg });
+  }
+  return out;
+}
+
+async function titleFor(ctx: Context, session: Session): Promise<string> {
+  let title = '';
+  await ctx.adapters[session.tool]
+    .read(session, 0, (raw) => {
+      if (title || raw.kind !== 'user') return;
+      title = raw.text.replace(/\s+/g, ' ').trim().slice(0, 72);
+    })
+    .catch(() => ({ offset: 0, dropped: 0 }));
+  return title || `work in ${ctx.cwd.split('/').pop() ?? 'this directory'}`;
+}
+
+/** Re-derive the facts in the ledger: git state, files in play, the last test run. */
+async function refreshFacts(ctx: Context, run: Run, dropped: number): Promise<void> {
+  const events = await ctx.store.tailEvents(run, 4000, 8 << 20);
+  const git = await gitInfo(ctx.cwd);
+  const { latestTest } = await import('./handoff/checks.js');
+  const facts = {
+    git,
+    test: latestTest(events),
+    dropped,
+    heldEvents: run.committed.events,
+  };
+  await ctx.store.appendLedger(run, derive(facts, editedFiles(events)));
+}
+
+// ------------------------------------------------------------------ handoff
+
+export interface Handoff {
+  run: Run;
+  from: Session | null;
+  to: Session;
+  /** `continue` appended to a session the tool already had; `fresh` wrote a new one. */
+  mode: 'continue' | 'fresh';
+  resume: { bin: string; args: string[] };
+  doc: string;
+  redacted: Hit[];
+  transcript?: string;
+}
+
+export interface HandoffOptions {
+  tool?: Tool;
+  session?: string;
+  /** Answers from the outgoing tool's own handoff turn, already parsed into entries. */
+  answers?: readonly LedgerEntry[];
+  /** Write a new session even though the tool already has one in this run. */
+  fresh?: boolean;
+  /** Write the whole conversation to a file and point at it from the document. */
+  withTranscript?: boolean;
+}
+
+export class AlreadyThere extends Error {
+  constructor(readonly session: Session) {
+    super(`the active session here is already ${session.tool}`);
+    this.name = 'AlreadyThere';
+  }
+}
+
+export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}): Promise<Handoff> {
+  const synced = await sync(ctx, {
+    ...(opts.tool ? { tool: opts.tool } : {}),
+    ...(opts.session ? { session: opts.session } : {}),
+  });
+  if (!synced) throw new Error(`no Claude Code or Codex session found for ${ctx.cwd}`);
+  if (synced.session.tool === to && !opts.fresh) throw new AlreadyThere(synced.session);
+
+  return ctx.store.withRun(synced.run.id, async (run) => {
+    if (opts.answers?.length) await ctx.store.appendLedger(run, opts.answers);
+
+    const redactor = await redactorFor_(ctx, run);
+    const entries: LedgerEntry[] = await ctx.store.readLedger(run);
+    const tail = await ctx.store.tailEvents(run, TAIL_TURNS * 4, 1 << 20);
+    const forFacts = await ctx.store.tailEvents(run, 4000, 8 << 20);
+    const git: Git | null = await gitInfo(ctx.cwd);
+    const checks = await collectChecks(ctx.cwd, forFacts, redactor);
+
+    const transcript = opts.withTranscript
+      ? await ctx.store.writeTranscript(run.id, renderTranscript(forFacts, run.title))
+      : undefined;
+
+    const existing = opts.fresh ? undefined : legFor(run, to);
+    const target = existing ? await ctx.adapters[to].find(ctx.cwd, existing.sessionId) : null;
+
+    const doc = renderDoc({
+      run,
+      to,
+      from: synced.session.tool === to ? null : synced.session.tool,
+      entries,
+      tail: tail.slice(-TAIL_TURNS * 2),
+      checks,
+      ...(latestCompaction(forFacts) === undefined ? {} : { compaction: latestCompaction(forFacts) }),
+      continuing: target !== null,
+      ...(transcript === undefined ? {} : { transcript }),
+    });
+
+    const ctxFor = { cwd: ctx.cwd, gitBranch: git?.branch };
+    let session: Session;
+    let mode: 'continue' | 'fresh';
+    if (target) {
+      const { to: end } = await ctx.adapters[to].append(target, doc, ctxFor);
+      session = { ...target, size: end, updatedAt: new Date().toISOString() };
+      mode = 'continue';
+      // Everything up to here is already in the run; only later turns get imported.
+      existing!.importedTo = end;
+      existing!.path = target.path;
+    } else {
+      session = await ctx.adapters[to].create(doc, tail.slice(-6), ctxFor);
+      mode = 'fresh';
+      run.legs.push({
+        tool: to,
+        sessionId: session.sessionId,
+        path: session.path,
+        startedAt: session.startedAt,
+        importedTo: session.size,
+        eventStart: run.committed.events,
+        seededFrom: { tool: synced.session.tool, sessionId: synced.session.sessionId },
+      });
+    }
+
+    await appendReceipt(ctx.store.dir(run.id), redactor.hits());
+    return {
+      run,
+      from: synced.session.tool === to ? null : synced.session,
+      to: session,
+      mode,
+      resume: ctx.adapters[to].resumeCommand(session),
+      doc,
+      redacted: redactor.hits(),
+      ...(transcript === undefined ? {} : { transcript }),
+    };
+  });
+}
+
+/** Every event of a run, for `baton log`. Bounded by a byte budget, newest-biased. */
+export async function recent(ctx: Context, run: Run, n: number): Promise<Event[]> {
+  return ctx.store.tailEvents(run, n, 8 << 20);
+}
+
+export { DOC_MAX };

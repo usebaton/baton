@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { clip, type Event, type Raw, type Tool } from '../model/event.js';
-import { appendPrivate, atomicWrite, eachLine, exists, FILE_MODE, mkdirPrivate, tailLines } from '../store/paths.js';
+import { type Event, type Raw, type Tool, clip } from '../model/event.js';
+import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
 import { onPath } from './claude.js';
-import { type Adapter, isCarried, MARK, type ReadResult, type Session, type WriteContext } from './types.js';
+import { Cwd } from './cwd.js';
+import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
 
 /**
  * Codex keeps one rollout per session at
@@ -83,28 +84,31 @@ export class CodexAdapter implements Adapter {
     // Bounded by files examined, not by files matched: a home with thousands of rollouts
     // in other repositories must not turn `baton` into a full scan of all of them.
     let looked = 0;
+    const match = await Cwd.of(cwd);
     for (const file of await this.rollouts()) {
       if (out.length >= limit || looked++ > 600) break;
-      const s = await this.describe(file, cwd);
+      const s = await this.describe(file, cwd, match);
       if (s) out.push(s);
     }
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   async find(cwd: string, sessionId: string): Promise<Session | null> {
+    const match = await Cwd.of(cwd);
     for (const file of await this.rollouts()) {
       if (!file.includes(sessionId)) continue;
-      const s = await this.describe(file, cwd);
+      const s = await this.describe(file, cwd, match);
       if (s) return s;
     }
     return null;
   }
 
-  private async describe(file: string, cwd: string): Promise<Session | null> {
+  private async describe(file: string, cwd: string, known?: Cwd): Promise<Session | null> {
     const st = await fs.stat(file).catch(() => null);
     if (!st?.isFile() || st.size === 0) return null;
     const meta = await head(file);
-    if (!meta || meta.payload?.cwd !== cwd) return null;
+    const match = known ?? (await Cwd.of(cwd));
+    if (!meta?.payload || !(await match.matches(meta.payload.cwd))) return null;
     const id = meta.payload.session_id ?? meta.payload.id;
     if (!id) return null;
     return {
@@ -241,6 +245,11 @@ export class CodexAdapter implements Adapter {
 
   resumeCommand(session: Session): { bin: string; args: string[] } {
     return { bin: 'codex', args: ['resume', session.sessionId] };
+  }
+
+  askCommand(session: Session): { bin: string; args: string[] } {
+    // `codex exec resume` is the non-interactive form; `-` as the prompt means stdin.
+    return { bin: 'codex', args: ['exec', 'resume', session.sessionId, '--skip-git-repo-check', '-'] };
   }
 }
 

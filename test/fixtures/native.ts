@@ -162,7 +162,12 @@ export const xEvent = (ordinal: number, text = 'duplicated') =>
     type: 'event_msg',
     ordinal,
     timestamp: '2026-12-02T10:01:00.000Z',
-    payload: { type: 'item_completed', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }, turn_id: 't1', thread_id: 'th1' },
+    payload: {
+      type: 'item_completed',
+      item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] },
+      turn_id: 't1',
+      thread_id: 'th1',
+    },
   }) as const;
 
 export const jsonl = (records: readonly unknown[]): string => records.map((r) => `${JSON.stringify(r)}\n`).join('');

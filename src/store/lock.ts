@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import { hostname } from 'node:os';
 import path from 'node:path';
-import { atomicWrite, FILE_MODE, mkdirPrivate } from './paths.js';
+import { FILE_MODE, atomicWrite, mkdirPrivate } from './paths.js';
 
 const OWNER = 'owner.json';
 

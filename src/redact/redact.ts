@@ -1,17 +1,17 @@
 import { createHmac } from 'node:crypto';
 import type { Raw } from '../model/event.js';
 import {
-  benignValue,
   DETECTORS,
   ENTROPY_LEN,
   ENTROPY_MIN,
+  VALUE_POSITION,
+  type Where,
+  benignValue,
   keySaysSecret,
   looksBenign,
   shannon,
-  VALUE_POSITION,
-  type Where,
 } from './patterns.js';
-import { compile, type Policy } from './policy.js';
+import { type Policy, compile } from './policy.js';
 
 export interface Hit {
   tag: string;

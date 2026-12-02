@@ -5,9 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Raw } from '../src/model/event.js';
 import { runKey } from '../src/redact/key.js';
 import { looksBenign, shannon } from '../src/redact/patterns.js';
-import { badPatterns, loadPolicy, Policy } from '../src/redact/policy.js';
-import { passthrough, redactorFor, token } from '../src/redact/redact.js';
+import { Policy, badPatterns, loadPolicy } from '../src/redact/policy.js';
 import { appendReceipt, read as readReceipt } from '../src/redact/receipt.js';
+import { passthrough, redactorFor, token } from '../src/redact/redact.js';
 import { ALLOW_WORTHY, BENIGN, SECRETS } from './fixtures/secrets.js';
 
 const KEY = Buffer.alloc(32, 7);
@@ -76,7 +76,9 @@ describe('the replacement token', () => {
 
   it('survives a JSON round trip inside a structured payload', () => {
     const red = r();
-    const todo = JSON.stringify({ todos: [{ content: 'rotate ghp_0123456789abcdefghijklmnopqrstuvwx', status: 'pending' }] });
+    const todo = JSON.stringify({
+      todos: [{ content: 'rotate ghp_0123456789abcdefghijklmnopqrstuvwx', status: 'pending' }],
+    });
     const { out } = red.text(todo, { kind: 'call', field: 'input', toolName: 'Bash' });
     expect(() => JSON.parse(out)).not.toThrow();
     expect(JSON.parse(out).todos[0].status).toBe('pending');
@@ -95,8 +97,12 @@ describe('tags', () => {
   });
 
   it('differ between runs, so a tag is useless outside the run that made it', () => {
-    const mine = r().text(uri, at).out.match(/#([a-z2-7]{6})/)![1];
-    const theirs = redactorFor(OTHER, policy()).text(uri, at).out.match(/#([a-z2-7]{6})/)![1];
+    const mine = r()
+      .text(uri, at)
+      .out.match(/#([a-z2-7]{6})/)![1];
+    const theirs = redactorFor(OTHER, policy())
+      .text(uri, at)
+      .out.match(/#([a-z2-7]{6})/)![1];
     expect(theirs).not.toBe(mine);
   });
 
@@ -182,8 +188,12 @@ describe('the entropy pass', () => {
     // base64 images, minified output — and redacting those makes the handoff wrong.
     expect(r({ disable: ['env-assignment'] }).text(dense, { kind: 'result', field: 'output' }).out).not.toBe(dense);
     expect(r({ disable: ['env-assignment'] }).text(dense, { kind: 'user', field: 'text' }).out).toBe(dense);
-    expect(r({ disable: ['env-assignment'], entropy: 'all' }).text(dense, { kind: 'user', field: 'text' }).out).not.toBe(dense);
-    expect(r({ disable: ['env-assignment'], entropy: 'off' }).text(dense, { kind: 'result', field: 'output' }).out).toBe(dense);
+    expect(
+      r({ disable: ['env-assignment'], entropy: 'all' }).text(dense, { kind: 'user', field: 'text' }).out,
+    ).not.toBe(dense);
+    expect(
+      r({ disable: ['env-assignment'], entropy: 'off' }).text(dense, { kind: 'result', field: 'output' }).out,
+    ).toBe(dense);
   });
 
   it('redacts a bare word assigned with = under a secret key, and not one after a colon', () => {
@@ -228,7 +238,7 @@ describe('the entropy pass', () => {
 });
 
 describe('redacting an event', () => {
-  const ev = (over: Partial<Raw> & Pick<Raw, 'kind'>): Raw => ({ at: '2026-12-02T00:00:00Z', ...over } as Raw);
+  const ev = (over: Partial<Raw> & Pick<Raw, 'kind'>): Raw => ({ at: '2026-12-02T00:00:00Z', ...over }) as Raw;
   const leak = 'ghp_0123456789abcdefghijklmnopqrstuvwx';
 
   it('cleans the text of every kind that has any', () => {

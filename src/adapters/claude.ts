@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { clip, type Event, type Raw, type Tool } from '../model/event.js';
-import { appendPrivate, atomicWrite, eachLine, exists, FILE_MODE, mkdirPrivate, tailLines } from '../store/paths.js';
-import { type Adapter, isCarried, MARK, type ReadResult, type Session, type WriteContext } from './types.js';
+import { type Event, type Raw, type Tool, clip } from '../model/event.js';
+import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
+import { Cwd } from './cwd.js';
+import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
 
 /**
  * Claude Code keeps one JSONL file per session under a directory named after the working
@@ -43,7 +44,17 @@ interface Record_ {
   message?: { role?: string; content?: unknown };
 }
 
-type Block = { type?: string; text?: string; thinking?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; content?: unknown; is_error?: boolean };
+type Block = {
+  type?: string;
+  text?: string;
+  thinking?: string;
+  id?: string;
+  name?: string;
+  input?: unknown;
+  tool_use_id?: string;
+  content?: unknown;
+  is_error?: boolean;
+};
 
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -78,16 +89,26 @@ export class ClaudeAdapter implements Adapter {
     return path.join(this.home, 'projects', encodeCwd(cwd));
   }
 
+  /** Every directory this cwd might have been recorded under, including via a symlink. */
+  private async dirsFor(cwd: string): Promise<{ dirs: string[]; match: Cwd }> {
+    const match = await Cwd.of(cwd);
+    return { dirs: [...new Set(match.spellings.map((c) => this.dirFor(c)))], match };
+  }
+
   async available(): Promise<boolean> {
     return onPath('claude');
   }
 
   async list(cwd: string, limit = 40): Promise<Session[]> {
-    const dir = this.dirFor(cwd);
-    const names = (await fs.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.jsonl'));
+    const { dirs, match } = await this.dirsFor(cwd);
+    const named: { name: string; full: string }[] = [];
+    for (const dir of dirs) {
+      for (const name of await fs.readdir(dir).catch(() => [])) {
+        if (name.endsWith('.jsonl')) named.push({ name, full: path.join(dir, name) });
+      }
+    }
     const stated = await Promise.all(
-      names.map(async (name) => {
-        const full = path.join(dir, name);
+      named.map(async ({ name, full }) => {
         const st = await fs.stat(full).catch(() => null);
         return st?.isFile() ? { name, full, st } : null;
       }),
@@ -100,7 +121,7 @@ export class ClaudeAdapter implements Adapter {
       if (out.length >= limit) break;
       const head = await firstConversationRecord(full);
       // The directory name is ambiguous by construction; the record is not.
-      if (!head || head.cwd !== cwd) continue;
+      if (!head || !(await match.matches(head.cwd))) continue;
       out.push({
         tool: 'claude',
         sessionId: name.slice(0, -'.jsonl'.length),
@@ -114,19 +135,23 @@ export class ClaudeAdapter implements Adapter {
   }
 
   async find(cwd: string, sessionId: string): Promise<Session | null> {
-    const full = path.join(this.dirFor(cwd), `${sessionId}.jsonl`);
-    const st = await fs.stat(full).catch(() => null);
-    if (!st?.isFile()) return null;
-    const head = await firstConversationRecord(full);
-    if (!head || head.cwd !== cwd) return null;
-    return {
-      tool: 'claude',
-      sessionId,
-      path: full,
-      startedAt: head.timestamp ?? st.birthtime.toISOString(),
-      updatedAt: st.mtime.toISOString(),
-      size: st.size,
-    };
+    const { dirs, match } = await this.dirsFor(cwd);
+    for (const dir of dirs) {
+      const full = path.join(dir, `${sessionId}.jsonl`);
+      const st = await fs.stat(full).catch(() => null);
+      if (!st?.isFile()) continue;
+      const head = await firstConversationRecord(full);
+      if (!head || !(await match.matches(head.cwd))) continue;
+      return {
+        tool: 'claude',
+        sessionId,
+        path: full,
+        startedAt: head?.timestamp ?? st.birthtime.toISOString(),
+        updatedAt: st.mtime.toISOString(),
+        size: st.size,
+      };
+    }
+    return null;
   }
 
   async read(session: Session, from: number, visit: (r: Raw) => void | Promise<void>): Promise<ReadResult> {
@@ -187,7 +212,8 @@ export class ClaudeAdapter implements Adapter {
       if (r.type === 'assistant') {
         for (const b of Array.isArray(content) ? (content as Block[]) : []) {
           if (b?.type === 'text' && b.text?.trim()) await visit({ kind: 'agent', text: b.text, at });
-          else if (b?.type === 'thinking' && b.thinking?.trim()) await visit({ kind: 'thinking', text: b.thinking, at });
+          else if (b?.type === 'thinking' && b.thinking?.trim())
+            await visit({ kind: 'thinking', text: b.thinking, at });
           else if (b?.type === 'tool_use') {
             const input = typeof b.input === 'string' ? b.input : JSON.stringify(b.input ?? {});
             const { text, dropped: cut } = clip(input);
@@ -239,7 +265,8 @@ export class ClaudeAdapter implements Adapter {
     const lines: string[] = [];
     let parent: string | null = null;
     const push = (text: string, role: 'user' | 'assistant') => {
-      const rec = role === 'user' ? userRecord(text, sessionId, ctx, parent) : assistantRecord(text, sessionId, ctx, parent);
+      const rec =
+        role === 'user' ? userRecord(text, sessionId, ctx, parent) : assistantRecord(text, sessionId, ctx, parent);
       parent = rec.uuid;
       lines.push(`${JSON.stringify(rec)}\n`);
     };
@@ -263,6 +290,11 @@ export class ClaudeAdapter implements Adapter {
 
   resumeCommand(session: Session): { bin: string; args: string[] } {
     return { bin: 'claude', args: ['--resume', session.sessionId] };
+  }
+
+  askCommand(session: Session): { bin: string; args: string[] } {
+    // -p is --print: answer once and exit. The prompt arrives on stdin.
+    return { bin: 'claude', args: ['--resume', session.sessionId, '-p'] };
   }
 }
 

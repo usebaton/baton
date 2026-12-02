@@ -1,0 +1,467 @@
+import { spawn } from 'node:child_process';
+import { Command } from 'commander';
+import { doctor, prune } from './doctor.js';
+import {
+  AlreadyThere,
+  type Context,
+  type Handoff,
+  type Row,
+  TOOLS,
+  defaultContext,
+  handTo,
+  recent,
+  survey,
+  sync,
+} from './engine.js';
+import { interrogate } from './handoff/interrogate.js';
+import { toEntries } from './ledger/ask.js';
+import type { Event, Tool } from './model/event.js';
+import { type LedgerEntry, byKind, live, newEntryId } from './model/ledger.js';
+import { shortId } from './model/run.js';
+import { read as readReceipt } from './redact/receipt.js';
+
+const out = (s = '') => process.stdout.write(`${s}\n`);
+const note = (s: string) => process.stderr.write(`${s}\n`);
+
+const VERBS = new Set(['ls', 'note', 'show', 'log', 'doc', 'forget', 'prune', 'doctor', 'redactions', 'help']);
+const isTool = (s: string): s is Tool => (TOOLS as readonly string[]).includes(s);
+
+/**
+ * Turn the shorthand into the real command.
+ *
+ * `baton codex` means hand this over to codex, and a bare `baton` means show me what is
+ * here. Both are rewrites rather than commander defaults because getting them wrong is
+ * subtle: the *value* of a global option must not be mistaken for the verb (`baton -C /p
+ * ls` is not `baton -C /p hand ls`), and the verb has to be inserted before any flags
+ * that belong to it (`baton --no-ask` is `hand --no-ask`, never `--no-ask hand`).
+ */
+export function withDefaultCommand(argv: readonly string[], known: (s: string) => boolean): string[] {
+  const args = [...argv];
+  const head = args.slice(0, 2);
+  const rest = args.slice(2);
+
+  const TAKES_VALUE = new Set(['-C', '--cwd', '-r', '--run', '-s', '--session']);
+  let i = 0;
+  while (i < rest.length) {
+    const arg = rest[i]!;
+    if (arg === '-h' || arg === '--help' || arg === '-V' || arg === '--version') return args;
+    if (TAKES_VALUE.has(arg)) {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith('--') && arg.includes('=')) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+
+  const verb = rest[i];
+  if (verb !== undefined && (VERBS.has(verb) || known(verb))) return args;
+  // Either nothing at all, or a flag with no verb in front of it.
+  if (verb === undefined) return [...head, ...rest, 'ls'];
+  if (verb.startsWith('-')) return [...head, ...rest.slice(0, i), 'ls', ...rest.slice(i)];
+  return args;
+}
+
+// ------------------------------------------------------------------ printing
+
+const dim = (s: string) => (process.stdout.isTTY ? `\x1b[2m${s}\x1b[0m` : s);
+const bold = (s: string) => (process.stdout.isTTY ? `\x1b[1m${s}\x1b[0m` : s);
+
+function ago(iso: string): string {
+  const secs = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (secs < 90) return `${Math.round(secs)}s ago`;
+  if (secs < 5400) return `${Math.round(secs / 60)}m ago`;
+  if (secs < 172_800) return `${Math.round(secs / 3600)}h ago`;
+  return `${Math.round(secs / 86_400)}d ago`;
+}
+
+function size(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1 << 20) return `${Math.round(bytes / 1024)}K`;
+  return `${(bytes / (1 << 20)).toFixed(1)}M`;
+}
+
+function printSurvey(rows: readonly Row[], cwd: string): void {
+  if (rows.length === 0) {
+    out(`No Claude Code or Codex sessions for ${cwd}.`);
+    out('');
+    out(`Start one, then come back: ${bold('claude')} or ${bold('codex')}.`);
+    return;
+  }
+  out(`${rows.length} session${rows.length === 1 ? '' : 's'} in ${cwd}`);
+  out('');
+  for (const row of rows) {
+    const { session: s, run } = row;
+    const mark = row.active ? bold('*') : ' ';
+    const id = s.sessionId.slice(0, 8);
+    const runLabel = run ? `run ${shortId(run.id)}` : dim('not tracked');
+    const legs = run && run.legs.length > 1 ? dim(` · ${run.legs.length} legs`) : '';
+    out(
+      `${mark} ${s.tool.padEnd(6)} ${id}  ${ago(s.updatedAt).padEnd(9)} ${size(s.size).padStart(6)}  ${runLabel}${legs}`,
+    );
+    if (run) out(`    ${dim(run.title)}`);
+  }
+  out('');
+  const active = rows.find((r) => r.active)!;
+  const other = TOOLS.find((t) => t !== active.session.tool)!;
+  out(`${dim('*')} is the one a bare command acts on. Hand it over with ${bold(`baton ${other}`)},`);
+  out(`or act on a specific one with ${bold(`baton -s <session> ${other}`)}.`);
+}
+
+function printHandoff(h: Handoff, launched: boolean): void {
+  const where = h.mode === 'continue' ? 'continuing' : 'a new';
+  out(
+    `Handed run ${shortId(h.run.id)} to ${bold(h.to.tool)} — ${where} session ${h.to.sessionId.slice(0, 8)}${
+      h.from ? dim(` (from ${h.from.tool} ${h.from.sessionId.slice(0, 8)})`) : ''
+    }`,
+  );
+  if (h.mode === 'continue') {
+    out(dim('  Its own history is intact; only what happened elsewhere was appended.'));
+  }
+  if (h.redacted.length > 0) {
+    const kinds = new Map<string, number>();
+    for (const x of h.redacted) kinds.set(x.kind, (kinds.get(x.kind) ?? 0) + 1);
+    note(
+      `baton: removed ${h.redacted.length} value${h.redacted.length === 1 ? '' : 's'} (${[...kinds]
+        .map(([k, n]) => `${n} ${k}`)
+        .join(', ')}); see \`baton redactions\``,
+    );
+  }
+  if (h.transcript) out(dim(`  Full conversation at ${h.transcript}`));
+  if (!launched) {
+    const { bin, args } = h.resume;
+    out('');
+    out(`Pick it up with: ${bold(`${bin} ${args.join(' ')}`)}`);
+  }
+}
+
+function printLedger(entries: readonly LedgerEntry[]): void {
+  const grouped = byKind(live(entries));
+  if (grouped.size === 0) {
+    out('Nothing in the ledger yet. It fills up as you hand the run back and forth,');
+    out(`or right now with ${bold('baton note "…"')}.`);
+    return;
+  }
+  for (const [kind, of] of grouped) {
+    out(bold(kind));
+    for (const e of of) {
+      const who = e.by === 'derived' ? '' : dim(` (${e.by})`);
+      out(`  - ${e.text.split('\n').join('\n    ')}${who}`);
+      if (e.why) out(dim(`    why: ${e.why}`));
+    }
+    out('');
+  }
+}
+
+function printEvents(events: readonly Event[]): void {
+  for (const e of events) {
+    const t = e.at.slice(11, 19);
+    switch (e.kind) {
+      case 'user':
+        out(`${dim(t)} ${bold('you')}      ${oneLine(e.text)}`);
+        break;
+      case 'agent':
+        out(`${dim(t)} ${e.leg.split(':')[0]?.padEnd(8)} ${oneLine(e.text)}`);
+        break;
+      case 'call':
+        out(`${dim(t)} ${dim('tool')}     ${e.name}: ${oneLine(e.input, 100)}`);
+        break;
+      case 'result':
+        if (e.failed) out(`${dim(t)} ${dim('failed')}   ${oneLine(e.output, 100)}`);
+        break;
+      case 'edit':
+        out(`${dim(t)} ${dim('edit')}     ${e.op} ${e.path}`);
+        break;
+      case 'compaction':
+        out(`${dim(t)} ${bold('compacted')} ${oneLine(e.text, 100)}`);
+        break;
+      case 'thinking':
+        break;
+    }
+  }
+}
+
+function oneLine(s: string, max = 140): string {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+// ------------------------------------------------------------------ commands
+
+interface Globals {
+  cwd?: string;
+  run?: string;
+  session?: string;
+}
+
+function contextFrom(g: Globals): Context {
+  return defaultContext(g.cwd ?? process.cwd());
+}
+
+async function resolveRun(ctx: Context, g: Globals) {
+  if (g.run) {
+    const run = await ctx.store.resolve(g.run);
+    if (!run) throw new Error(`no run matching ${g.run}`);
+    return run;
+  }
+  const result = await sync(ctx, g.session ? { session: g.session } : undefined);
+  if (!result) throw new Error(`no Claude Code or Codex session for ${ctx.cwd}`);
+  return result.run;
+}
+
+async function launch(bin: string, args: readonly string[]): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(bin, [...args], { stdio: 'inherit' });
+    child.on('error', (err) => {
+      note(`baton: could not launch ${bin}: ${err.message}`);
+      resolve(1);
+    });
+    child.on('close', (code) => resolve(code ?? 0));
+  });
+}
+
+export async function main(argv: readonly string[]): Promise<void> {
+  const program = new Command();
+  program
+    .name('baton')
+    .description('Pass a coding task between Claude Code and Codex without dropping the baton.')
+    .version('0.0.0')
+    .option('-C, --cwd <dir>', 'act on this directory instead of the current one')
+    .option('-r, --run <id>', 'a specific run, by id or any unambiguous prefix')
+    .option('-s, --session <id>', 'a specific session, instead of the one most recently touched')
+    .showHelpAfterError();
+
+  program
+    .command('ls', { isDefault: true })
+    .description('show every session in this directory and the run each belongs to')
+    .action(async () => {
+      const ctx = contextFrom(program.opts());
+      printSurvey(await survey(ctx), ctx.cwd);
+    });
+
+  for (const tool of TOOLS) {
+    program
+      .command(tool)
+      .description(`hand the task to ${tool} and pick it up there`)
+      .option('--no-ask', 'skip asking the tool being left what it knows (faster, less carried over)')
+      .option('--no-launch', 'write the handoff but do not start the tool')
+      .option('--fresh', 'write a new session even if this run already has one in that tool')
+      .option('--transcript', 'also write the whole conversation to a file and point at it')
+      .action(async (opts: { ask: boolean; launch: boolean; fresh?: boolean; transcript?: boolean }) => {
+        const g: Globals = program.opts();
+        const ctx = contextFrom(g);
+        const first = await sync(ctx, g.session ? { session: g.session } : undefined);
+        if (!first) {
+          note(`baton: no Claude Code or Codex session for ${ctx.cwd}`);
+          process.exitCode = 1;
+          return;
+        }
+        if (first.created) out(dim(`Tracking a new run ${shortId(first.run.id)}: ${first.run.title}`));
+        if (first.mixed.length > 0) {
+          for (const m of first.mixed) {
+            note(
+              `baton: run ${shortId(first.run.id)} holds ${m.sessions} of your own ${m.tool} sessions, so a handoff carries all of them.`,
+            );
+          }
+        }
+
+        let answers: LedgerEntry[] = [];
+        if (opts.ask && first.session.tool !== tool) {
+          const adapter = ctx.adapters[first.session.tool];
+          if (await adapter.available()) {
+            note(dim(`baton: asking ${first.session.tool} what it knows that the code does not say…`));
+            const asked = await interrogate(adapter, first.session);
+            if ('answer' in asked) {
+              answers = toEntries(asked.answer, first.session.tool, `${first.session.tool}:${first.session.sessionId}`);
+              note(dim(`baton: ${answers.length} entries added to the ledger`));
+            } else {
+              note(`baton: ${asked.failed}; handing over what baton already knows`);
+            }
+          } else {
+            note(
+              `baton: ${first.session.tool} is not on PATH, so it could not be asked; handing over what baton knows`,
+            );
+          }
+        }
+
+        try {
+          const h = await handTo(ctx, tool, {
+            ...(g.session ? { session: g.session } : {}),
+            ...(answers.length ? { answers } : {}),
+            ...(opts.fresh ? { fresh: true } : {}),
+            ...(opts.transcript ? { withTranscript: true } : {}),
+          });
+          printHandoff(h, opts.launch);
+          if (opts.launch) {
+            const { bin, args } = h.resume;
+            process.exitCode = await launch(bin, args);
+          }
+        } catch (err) {
+          if (!(err instanceof AlreadyThere)) throw err;
+          out(`The session here is already ${tool} (${err.session.sessionId.slice(0, 8)}). Nothing to hand over.`);
+          out(dim(`Resume it with: ${ctx.adapters[tool].resumeCommand(err.session).bin} --resume …`));
+          out(dim('Or use --fresh to start a new session carrying this run.'));
+        }
+      });
+  }
+
+  program
+    .command('note <text>')
+    .description('add something to the run’s ledger by hand')
+    .option(
+      '-k, --kind <kind>',
+      'goal, acceptance, constraint, decision, deadend, trap, assumption or state',
+      'constraint',
+    )
+    .option('-w, --why <why>', 'the reason, which for a decision or a dead end is the whole value')
+    .action(async (text: string, opts: { kind: string; why?: string }) => {
+      const ctx = contextFrom(program.opts());
+      const run = await resolveRun(ctx, program.opts());
+      const kind = opts.kind as LedgerEntry['kind'];
+      await ctx.store.withRun(run.id, async (r) => {
+        await ctx.store.appendLedger(r, [
+          {
+            id: newEntryId(),
+            at: new Date().toISOString(),
+            by: 'you',
+            kind,
+            subject: text.slice(0, 80),
+            text,
+            ...(opts.why ? { why: opts.why } : {}),
+          },
+        ]);
+      });
+      out(`Noted on run ${shortId(run.id)} as ${kind}.`);
+    });
+
+  program
+    .command('show')
+    .description('print the run’s ledger: what it is, what was decided, what did not work')
+    .action(async () => {
+      const ctx = contextFrom(program.opts());
+      const run = await resolveRun(ctx, program.opts());
+      out(bold(run.title));
+      out(
+        dim(
+          `run ${shortId(run.id)} · ${run.legs.length} session${run.legs.length === 1 ? '' : 's'} · ${run.committed.events} events held`,
+        ),
+      );
+      out('');
+      printLedger(await ctx.store.readLedger(run));
+    });
+
+  program
+    .command('log')
+    .description('print the end of the run’s conversation')
+    .option('-n, --count <n>', 'how many events', '40')
+    .action(async (opts: { count: string }) => {
+      const ctx = contextFrom(program.opts());
+      const run = await resolveRun(ctx, program.opts());
+      printEvents(await recent(ctx, run, Math.max(1, Number(opts.count) || 40)));
+    });
+
+  program
+    .command('doc')
+    .description('print the handoff document that would be written, without writing it')
+    .argument('<tool>', 'the tool it would be written for')
+    .action(async (tool: string) => {
+      if (!isTool(tool)) throw new Error(`${tool} is not a tool baton knows`);
+      const ctx = contextFrom(program.opts());
+      // Dry run: build the document, then undo the leg it would have recorded.
+      const h = await handTo(ctx, tool, {
+        fresh: true,
+        ...(program.opts().session ? { session: program.opts().session } : {}),
+      });
+      await ctx.store.withRun(h.run.id, async (r) => {
+        r.legs = r.legs.filter((l) => l.sessionId !== h.to.sessionId);
+      });
+      const { promises: fs } = await import('node:fs');
+      await fs.rm(h.to.path, { force: true });
+      out(h.doc);
+    });
+
+  program
+    .command('redactions')
+    .description('what baton removed from this run before handing it over')
+    .action(async () => {
+      const ctx = contextFrom(program.opts());
+      const run = await resolveRun(ctx, program.opts());
+      const rows = await readReceipt(ctx.store.dir(run.id));
+      if (rows.length === 0) {
+        out('Nothing was removed from this run.');
+        return;
+      }
+      out(`${rows.length} value${rows.length === 1 ? '' : 's'} removed from run ${shortId(run.id)}`);
+      out('');
+      for (const x of rows) {
+        out(`  ${x.tag}  ${x.kind.padEnd(16)} ${x.preview.padEnd(8)} ${dim(`${x.detector} · seen ${x.count}×`)}`);
+      }
+      out('');
+      out(dim('baton keeps no copy of these. Read the value from wherever it really lives.'));
+    });
+
+  program
+    .command('forget')
+    .description('delete a run: its conversation, its ledger and its redaction key')
+    .option('--sessions', 'also delete the native session files baton itself wrote')
+    .option('-y, --yes', 'do it')
+    .action(async (opts: { sessions?: boolean; yes?: boolean }) => {
+      const ctx = contextFrom(program.opts());
+      const run = await resolveRun(ctx, program.opts());
+      const mine = run.legs.filter((l) => l.seededFrom);
+      const yours = run.legs.filter((l) => !l.seededFrom);
+
+      if (!opts.yes) {
+        out(`Would delete run ${shortId(run.id)}: ${run.title}`);
+        out(`  ${run.committed.events} events, its ledger, and its redaction key`);
+        if (opts.sessions) {
+          out(`  ${mine.length} session file${mine.length === 1 ? '' : 's'} baton wrote`);
+        }
+        out(
+          dim(
+            `  ${yours.length} session${yours.length === 1 ? '' : 's'} you started ${yours.length === 1 ? 'is' : 'are'} never touched`,
+          ),
+        );
+        out('');
+        out(`Add ${bold('--yes')} to go ahead.`);
+        return;
+      }
+
+      if (opts.sessions) {
+        const { promises: fs } = await import('node:fs');
+        for (const leg of mine) await fs.rm(leg.path, { force: true });
+      }
+      await ctx.store.remove(run.id);
+      out(`Forgot run ${shortId(run.id)}.`);
+    });
+
+  program
+    .command('prune')
+    .description('remove unreadable runs and directory markers that point at nothing')
+    .action(async () => {
+      const ctx = contextFrom(program.opts());
+      const { runs, marks } = await prune(ctx);
+      out(
+        `Removed ${runs.length} unreadable run${runs.length === 1 ? '' : 's'} and ${marks.length} stale marker${marks.length === 1 ? '' : 's'}.`,
+      );
+    });
+
+  program
+    .command('doctor')
+    .description('check the install, the store and the redaction policy')
+    .option('--repair', 'tighten any file permissions that are too open')
+    .action(async (opts: { repair?: boolean }) => {
+      const ctx = contextFrom(program.opts());
+      const checks = await doctor(ctx, opts);
+      for (const c of checks) {
+        const mark = c.state === 'ok' ? '✓' : c.state === 'warn' ? '!' : '✗';
+        out(`${mark} ${c.name.padEnd(20)} ${c.detail}`);
+        if (c.fix) out(`  ${dim(`fix: ${c.fix}`)}`);
+      }
+      if (checks.some((c) => c.state === 'bad')) process.exitCode = 1;
+    });
+
+  await program.parseAsync(withDefaultCommand(argv, isTool));
+}

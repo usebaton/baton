@@ -6,13 +6,13 @@ import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
 import type { Raw } from '../src/model/event.js';
 import {
+  CWD,
   cAssistant,
   cCall,
   cCompaction,
   cResult,
   cThinking,
   cUser,
-  CWD,
   jsonl,
   xCall,
   xEvent,
@@ -187,7 +187,10 @@ describe('reading a Claude session', () => {
 
 describe('writing into a Claude session', () => {
   it('appends to the session you already have, chaining from its last record', async () => {
-    const file = await putClaude('s1', [cUser('one', { uuid: 'u1' }), cAssistant('two', { uuid: 'u2', parentUuid: 'u1' })]);
+    const file = await putClaude('s1', [
+      cUser('one', { uuid: 'u1' }),
+      cAssistant('two', { uuid: 'u2', parentUuid: 'u1' }),
+    ]);
     const s = (await claude.find(CWD, 's1'))!;
     const { from, to } = await claude.append(s, '## Carried over\nthe plan', { cwd: CWD, gitBranch: 'main' });
 
@@ -205,10 +208,7 @@ describe('writing into a Claude session', () => {
   });
 
   it('chains across a compaction, where Claude itself leaves the parent null', async () => {
-    await putClaude('s1', [
-      cUser('one', { uuid: 'u1' }),
-      ...cCompaction('summary', { uuid: 'u9', parentUuid: 'u1' }),
-    ]);
+    await putClaude('s1', [cUser('one', { uuid: 'u1' }), ...cCompaction('summary', { uuid: 'u9', parentUuid: 'u1' })]);
     const s = (await claude.find(CWD, 's1'))!;
     await claude.append(s, 'next', { cwd: CWD });
     const lines = (await fs.readFile(s.path, 'utf8')).trim().split('\n');
