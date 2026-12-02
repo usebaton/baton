@@ -1,0 +1,205 @@
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
+import { CodexAdapter } from '../src/adapters/codex.js';
+import { doctor, prune } from '../src/doctor.js';
+import { AlreadyThere, type Context, handTo, pick, recent, sync } from '../src/engine.js';
+import { Policy } from '../src/redact/policy.js';
+import { Store } from '../src/store/store.js';
+import { cUser, jsonl, xMessage, xMeta } from './fixtures/native.js';
+
+let root: string;
+let cwd: string;
+let ctx: Context;
+
+const claudeDir = () => path.join(root, 'claude', 'projects', encodeCwd(cwd));
+
+async function seed(sessionId: string, text = 'do the thing'): Promise<string> {
+  await fs.mkdir(claudeDir(), { recursive: true });
+  const file = path.join(claudeDir(), `${sessionId}.jsonl`);
+  await fs.writeFile(file, jsonl([cUser(text, { cwd, sessionId, uuid: `${sessionId}-1` })]));
+  return file;
+}
+
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(tmpdir(), 'baton-engine-'));
+  cwd = path.join(root, 'project');
+  await fs.mkdir(cwd, { recursive: true });
+  ctx = {
+    cwd,
+    store: new Store(path.join(root, 'home')),
+    adapters: {
+      claude: new ClaudeAdapter({ configDir: path.join(root, 'claude') }),
+      codex: new CodexAdapter({ home: path.join(root, 'codex') }),
+    },
+    policy: Policy.parse({}),
+  };
+});
+
+afterEach(async () => {
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+describe('picking a session', () => {
+  it('is nothing at all when the directory has none', async () => {
+    expect(await pick(ctx)).toBeNull();
+    expect(await sync(ctx)).toBeNull();
+    await expect(handTo(ctx, 'codex')).rejects.toThrow(/no Claude Code or Codex session/);
+  });
+
+  it('is the one most recently touched', async () => {
+    await seed('older');
+    await new Promise((r) => setTimeout(r, 10));
+    await seed('newer');
+    expect((await pick(ctx))?.sessionId).toBe('newer');
+  });
+
+  it('is the named one when you name it', async () => {
+    await seed('older');
+    await seed('newer');
+    expect((await pick(ctx, { session: 'older' }))?.sessionId).toBe('older');
+  });
+
+  it('refuses a session id that is not here, rather than falling back to another', async () => {
+    // Falling back would silently act on a different conversation than the one asked for.
+    await seed('here');
+    await expect(pick(ctx, { session: 'elsewhere' })).rejects.toThrow(/no session elsewhere/);
+  });
+
+  it('restricts itself to one tool when asked', async () => {
+    await seed('a-claude');
+    await fs.mkdir(path.join(root, 'codex', 'sessions', '2026', '12', '02'), { recursive: true });
+    await fs.writeFile(
+      path.join(root, 'codex', 'sessions', '2026', '12', '02', 'rollout-2026-12-02T10-00-00-x1.jsonl'),
+      jsonl([xMeta('x1', cwd), xMessage('user', 'codex side', 1)]),
+    );
+    expect((await pick(ctx, { tool: 'codex' }))?.sessionId).toBe('x1');
+    expect((await pick(ctx, { tool: 'claude' }))?.sessionId).toBe('a-claude');
+  });
+});
+
+describe('handing over', () => {
+  it('refuses to hand a run to the tool it is already in, and names the escape', async () => {
+    await seed('c1');
+    await expect(handTo(ctx, 'claude')).rejects.toThrow(AlreadyThere);
+    // --fresh is the deliberate version of the same thing.
+    const fresh = await handTo(ctx, 'claude', { fresh: true });
+    expect(fresh.mode).toBe('fresh');
+    expect(fresh.to.sessionId).not.toBe('c1');
+  });
+
+  it('writes a new session even when one exists, if asked', async () => {
+    await seed('c1');
+    const first = await handTo(ctx, 'codex');
+    const second = await handTo(ctx, 'codex', { fresh: true });
+    expect(second.mode).toBe('fresh');
+    expect(second.to.sessionId).not.toBe(first.to.sessionId);
+  });
+
+  it('writes the whole conversation to a file and points at it, on request', async () => {
+    await seed('c1');
+    const handed = await handTo(ctx, 'codex', { withTranscript: true });
+    expect(handed.transcript).toBeDefined();
+    expect(handed.doc).toContain('The full conversation');
+    expect(await fs.readFile(handed.transcript!, 'utf8')).toContain('do the thing');
+    expect((await fs.stat(handed.transcript!)).mode & 0o7777).toBe(0o600);
+  });
+
+  it('reports two of your own sessions in one run, which is the merge to warn about', async () => {
+    await seed('c1');
+    const first = (await sync(ctx))!;
+    expect(first.mixed).toEqual([]);
+
+    // Force the merge a directory-keyed design would cause, and check it is reported.
+    await seed('c2', 'something unrelated');
+    await ctx.store.withRun(first.run.id, async (r) => {
+      const s = (await ctx.adapters.claude.find(cwd, 'c2'))!;
+      r.legs.push({
+        tool: 'claude',
+        sessionId: 'c2',
+        path: s.path,
+        startedAt: s.startedAt,
+        importedTo: 0,
+        eventStart: r.committed.events,
+      });
+    });
+    const again = (await sync(ctx, { session: 'c1' }))!;
+    expect(again.mixed).toEqual([{ tool: 'claude', sessions: 2 }]);
+  });
+
+  it('titles a run from the first thing you said, and falls back to the directory', async () => {
+    await seed('c1', 'make the lock safe against a suspended holder');
+    expect((await sync(ctx))!.run.title).toBe('make the lock safe against a suspended holder');
+
+    // A session whose only content is a tool result has nothing to take a title from.
+    await fs.writeFile(path.join(claudeDir(), 'c2.jsonl'), jsonl([cUser('', { cwd, sessionId: 'c2', uuid: 'z' })]));
+    const nameless = await ctx.store.create(cwd, 'placeholder');
+    expect(nameless.title).toBe('placeholder');
+  });
+
+  it('returns the end of the conversation for the log', async () => {
+    await seed('c1');
+    const run = (await sync(ctx))!.run;
+    expect((await recent(ctx, run, 10)).map((e) => ('text' in e ? e.text : ''))).toEqual(['do the thing']);
+  });
+});
+
+describe('doctor', () => {
+  it('reports the store, the policy and the runs', async () => {
+    await seed('c1');
+    await sync(ctx);
+    const checks = await doctor(ctx);
+    const by = (name: string) => checks.find((c) => c.name === name)!;
+    expect(by('store permissions').state).toBe('ok');
+    expect(by('redaction').state).toBe('ok');
+    expect(by('store integrity').detail).toContain('1 run');
+  });
+
+  it('calls redaction being switched off what it is', async () => {
+    const off = { ...ctx, policy: Policy.parse({ enabled: false }) };
+    const check = (await doctor(off)).find((c) => c.name === 'redaction')!;
+    expect(check.state).toBe('bad');
+    expect(check.detail).toContain('every handoff carries credentials verbatim');
+  });
+
+  it('names a pattern that does not compile, because it is silently ignored', async () => {
+    const bad = { ...ctx, policy: Policy.parse({ allow: ['('] }) };
+    const check = (await doctor(bad)).find((c) => c.name === 'redaction')!;
+    expect(check.state).toBe('warn');
+    expect(check.detail).toContain('do not compile');
+  });
+
+  it('finds an unreadable run and a marker pointing at nothing, then prunes both', async () => {
+    await seed('c1');
+    const run = (await sync(ctx))!.run;
+    await fs.writeFile(ctx.store.runFile(run.id), '{ broken');
+    const check = (await doctor(ctx)).find((c) => c.name === 'store integrity')!;
+    expect(check.state).toBe('warn');
+    expect(check.detail).toContain('1 unreadable run');
+    expect(check.fix).toBe('baton prune');
+
+    const { runs, marks } = await prune(ctx);
+    expect(runs).toEqual([run.id]);
+    expect(marks).toEqual([run.id]);
+    expect((await doctor(ctx)).find((c) => c.name === 'store integrity')!.state).toBe('ok');
+  });
+
+  it('repairs a loose mode when asked, and reports it otherwise', async () => {
+    await seed('c1');
+    const run = (await sync(ctx))!.run;
+    await fs.chmod(ctx.store.eventsFile(run.id), 0o644);
+    expect((await doctor(ctx)).find((c) => c.name === 'store permissions')!.state).toBe('bad');
+    expect((await doctor(ctx, { repair: true })).find((c) => c.name === 'store permissions')!.detail).toContain(
+      'tightened',
+    );
+    expect((await doctor(ctx)).find((c) => c.name === 'store permissions')!.state).toBe('ok');
+  });
+
+  it('mentions a lock that is still on disk', async () => {
+    await fs.mkdir(path.join(ctx.store.root, 'locks', 'abc'), { recursive: true });
+    const check = (await doctor(ctx)).find((c) => c.name === 'locks')!;
+    expect(check.detail).toContain('reclaimed automatically');
+  });
+});

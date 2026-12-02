@@ -128,9 +128,22 @@ function* candidates(raw: string): Generator<string> {
   yield text;
   const fenced = text.match(/```(?:json)?\s*\n([\s\S]*?)```/);
   if (fenced?.[1]) yield fenced[1].trim();
-  // The first balanced brace group, so surrounding prose does not break the parse.
-  const start = text.indexOf('{');
-  if (start === -1) return;
+  // Balanced brace groups, so surrounding prose does not break the parse. Each `{` is
+  // tried as a start, not just the first one: a reply that explains itself before
+  // answering ("note the {} syntax: {…}") puts a stray brace ahead of the object, and
+  // starting there finds no balanced group at all.
+  let from = 0;
+  for (let tries = 0; tries < 20; tries++) {
+    const start = text.indexOf('{', from);
+    if (start === -1) return;
+    const end = closes(text, start);
+    if (end !== -1) yield text.slice(start, end + 1);
+    from = start + 1;
+  }
+}
+
+/** Index of the `}` that closes the `{` at `start`, ignoring braces inside strings. */
+function closes(text: string, start: number): number {
   let depth = 0;
   let inString = false;
   let escaped = false;
@@ -144,14 +157,15 @@ function* candidates(raw: string): Generator<string> {
       escaped = true;
       continue;
     }
-    if (ch === '"') inString = !inString;
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
     if (inString) continue;
     if (ch === '{') depth++;
-    else if (ch === '}' && --depth === 0) {
-      yield text.slice(start, i + 1);
-      return;
-    }
+    else if (ch === '}' && --depth === 0) return i;
   }
+  return -1;
 }
 
 /** The answer as ledger entries, with subjects that let a later answer supersede this one. */

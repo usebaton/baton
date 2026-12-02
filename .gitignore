@@ -6,3 +6,6 @@ coverage/
 
 # Scratch space for manual round-trip checks against real tools.
 scratch/
+
+# Needs a token with `workflow` scope to push. See README / the note in this file.
+.github/workflows/

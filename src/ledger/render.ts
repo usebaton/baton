@@ -240,7 +240,11 @@ export function fit(parts: readonly string[], max = DOC_MAX): string {
   const join = (xs: readonly string[]) => xs.join('\n\n');
   while (kept.length > 1 && join(kept).length > max) {
     const gone = kept.pop()!;
-    dropped.push(gone.split('\n')[0]?.replace(/^#+\s*/, '') ?? 'a section');
+    // The label is the section's heading, and it is capped: a section that is one very
+    // long line would otherwise put that entire line into the note explaining that it
+    // was dropped, which is the opposite of fitting.
+    const label = (gone.split('\n')[0] ?? '').replace(/^#+\s*/, '').trim();
+    dropped.push(label.length > 0 ? label.slice(0, 60) : 'a section');
   }
   const body = join(kept);
   if (dropped.length === 0) return body;
