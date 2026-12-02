@@ -6,6 +6,7 @@ import { type Event, type Raw, type Tool, clip } from '../model/event.js';
 import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
 import { onPath } from './claude.js';
 import { Cwd } from './cwd.js';
+import { stripInjected } from './injected.js';
 import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
 
 /**
@@ -144,8 +145,17 @@ export class CodexAdapter implements Adapter {
           // block and tool descriptions. 66 of them in the local corpus. Handing those to
           // Claude presents another tool's configuration as something you asked for.
           if (p.role === 'developer') return;
-          if (p.role === 'assistant') await visit({ kind: 'agent', text, at });
-          else if (!isCarried(text)) await visit({ kind: 'user', text, at });
+          if (p.role === 'assistant') {
+            await visit({ kind: 'agent', text, at });
+            return;
+          }
+          if (isCarried(text)) return;
+          // Codex injects AGENTS.md and an environment block as a `user` turn. Measured
+          // on a real session: 1,938 characters of project instructions arriving as
+          // something you said, which then became the run's title and would have been
+          // handed to the other tool as the task.
+          const own = stripInjected(text);
+          if (own) await visit({ kind: 'user', text: own, at });
           return;
         }
         case 'custom_tool_call': {

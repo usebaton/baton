@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
+import { isWhollyInjected, stripInjected } from '../src/adapters/injected.js';
 import type { Raw } from '../src/model/event.js';
 import {
   CWD,
@@ -185,7 +186,43 @@ describe('reading a Claude session', () => {
   });
 });
 
+describe('injected envelopes', () => {
+  it('strips every envelope a tool puts inside a turn of yours', () => {
+    for (const envelope of [
+      '<INSTRUCTIONS>rules</INSTRUCTIONS>',
+      '<environment_context><cwd>/p</cwd></environment_context>',
+      '<user_instructions>rules</user_instructions>',
+      '<system-reminder>a reminder</system-reminder>',
+      '<command-message>running</command-message>',
+      '<local-command-stdout>output</local-command-stdout>',
+      '# AGENTS.md instructions',
+      '## CLAUDE.md instructions',
+    ]) {
+      expect(stripInjected(envelope), envelope).toBe('');
+      expect(isWhollyInjected(envelope), envelope).toBe(true);
+    }
+  });
+
+  it('leaves a turn you actually typed completely alone', () => {
+    for (const real of ['fix the lock', 'see <INSTRUCTIONS.md> for the rules', 'the <cwd> tag is odd']) {
+      expect(stripInjected(real), real).toBe(real);
+      expect(isWhollyInjected(real), real).toBe(false);
+    }
+    expect(isWhollyInjected('')).toBe(false);
+  });
+});
+
 describe('writing into a Claude session', () => {
+  it('leaves an unflagged system reminder out of a user turn', async () => {
+    // isMeta covers this on every record seen so far. This is the belt to that braces.
+    await putClaude('s1', [
+      cUser('<system-reminder>skills available</system-reminder>', { uuid: 'u1' }),
+      cUser('<system-reminder>note</system-reminder>\nthe real question', { uuid: 'u2' }),
+    ]);
+    const { events } = await all(claude, CWD, 's1');
+    expect(events).toEqual([expect.objectContaining({ kind: 'user', text: 'the real question' })]);
+  });
+
   it('appends to the session you already have, chaining from its last record', async () => {
     const file = await putClaude('s1', [
       cUser('one', { uuid: 'u1' }),
@@ -281,6 +318,39 @@ describe('reading a Codex session', () => {
     const { events } = await all(codex, CWD, 'x1');
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ kind: 'user', text: 'what I typed' });
+  });
+
+  it('leaves out the project instructions Codex injects as a user turn', async () => {
+    // Found by running it for real, not by reading the format. In a live session the
+    // message at index 7 has role "user", is 1,938 characters long, and is entirely
+    // AGENTS.md plus an environment block. Imported as-is it became the run's title and
+    // would have been handed to the other tool as the task.
+    const injected = [
+      '# AGENTS.md instructions',
+      '',
+      '<INSTRUCTIONS>',
+      'Use posthog-cli for all PostHog queries.',
+      '</INSTRUCTIONS>',
+      '<environment_context>',
+      '  <cwd>/proj/app</cwd>',
+      '  <shell>zsh</shell>',
+      '</environment_context>',
+    ].join('\n');
+    await putCodex('x1', [xMeta('x1'), xMessage('user', injected, 1), xMessage('user', 'what I actually typed', 2)]);
+
+    const { events } = await all(codex, CWD, 'x1');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: 'user', text: 'what I actually typed' });
+  });
+
+  it('keeps a real prompt that arrives after an injected block', async () => {
+    // Stripping rather than skipping the whole message. If a tool starts appending the
+    // prompt after the environment block — a reasonable thing for it to do — a
+    // skip-the-message rule loses what you typed, silently.
+    const mixed = '<environment_context>\n  <cwd>/proj/app</cwd>\n</environment_context>\nfix the lock';
+    await putCodex('x1', [xMeta('x1'), xMessage('user', mixed, 1)]);
+    const { events } = await all(codex, CWD, 'x1');
+    expect(events).toEqual([expect.objectContaining({ kind: 'user', text: 'fix the lock' })]);
   });
 
   it('yields nothing for reasoning, which is opaque', async () => {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { type Event, type Raw, type Tool, clip } from '../model/event.js';
 import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
 import { Cwd } from './cwd.js';
+import { stripInjected } from './injected.js';
 import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
 
 /**
@@ -205,7 +206,10 @@ export class ClaudeAdapter implements Adapter {
         if (r.isMeta) return;
         const text = textOf(content);
         if (!text.trim() || isCarried(text)) return;
-        await visit({ kind: 'user', text, at });
+        // isMeta covers this on every record seen so far; stripping is the belt to that
+        // braces, and keeps a real prompt that happens to follow an injected block.
+        const own = stripInjected(text);
+        if (own) await visit({ kind: 'user', text: own, at });
         return;
       }
 
