@@ -67,7 +67,7 @@ afterEach(async () => {
 
 describe('the Claude cwd encoding', () => {
   it('matches what Claude actually writes', () => {
-    expect(encodeCwd('/Users/masterchen/dreamlake-workspace')).toBe('-Users-masterchen-dreamlake-workspace');
+    expect(encodeCwd('/Users/me/work/my-project')).toBe('-Users-me-work-my-project');
     expect(encodeCwd('/Users/me/PycharmProjects/test/rpc')).toBe('-Users-me-PycharmProjects-test-rpc');
   });
 

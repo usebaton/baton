@@ -1,17 +1,51 @@
 {
-  "name": "@charlie-chen/baton",
-  "version": "0.0.0",
-  "description": "Pass a coding task between Claude Code and Codex without dropping the baton.",
-  "keywords": ["claude-code", "codex", "handoff", "session", "cli", "agent"],
+  "name": "@usebaton/baton",
+  "version": "0.1.0",
+  "description": "Move a coding task between Claude Code and Codex without losing context. Continues the session you already had, and carries the goal, decisions and dead ends with it.",
+  "keywords": [
+    "claude-code",
+    "claude",
+    "codex",
+    "openai-codex",
+    "anthropic",
+    "ai-agent",
+    "coding-agent",
+    "agentic",
+    "llm",
+    "cli",
+    "session",
+    "resume",
+    "handoff",
+    "context",
+    "context-window",
+    "developer-tools",
+    "devtools",
+    "productivity"
+  ],
   "license": "MIT",
   "author": "Charlie Chen <charlie@fortyfive.ai>",
+  "homepage": "https://github.com/usebaton/baton#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/usebaton/baton.git"
+  },
+  "bugs": {
+    "url": "https://github.com/usebaton/baton/issues"
+  },
   "type": "module",
-  "engines": { "node": ">=20.11" },
+  "engines": {
+    "node": ">=20.11"
+  },
   "bin": {
     "baton": "bin/baton.js",
     "bt": "bin/baton.js"
   },
-  "files": ["bin", "dist", "README.md", "LICENSE"],
+  "files": [
+    "bin",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
     ".": "./dist/index.js"
   },
@@ -23,6 +57,9 @@
     "lint": "biome check src test",
     "fix": "biome check --write src test",
     "prepare": "npm run build"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "dependencies": {
     "commander": "^12.1.0",
