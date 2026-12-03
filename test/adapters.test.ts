@@ -527,13 +527,18 @@ describe('writing into a Codex session', () => {
 
     expect(from).toBe(s.size);
     expect(to).toBe((await fs.stat(file)).size);
-    const added = JSON.parse((await fs.readFile(file, 'utf8')).trim().split('\n').at(-1)!) as {
+    const lines = (await fs.readFile(file, 'utf8')).trim().split('\n');
+    // Two records per turn: the one the model reads, then the one the interface draws.
+    const item = JSON.parse(lines.at(-2)!) as {
       ordinal: number;
       payload: { role: string; content: { text: string }[] };
     };
-    expect(added.ordinal).toBe(8);
-    expect(added.payload.role).toBe('user');
-    expect(added.payload.content[0]!.text).toContain('the plan');
+    const drawn = JSON.parse(lines.at(-1)!) as { ordinal: number; type: string };
+    expect(item.ordinal).toBe(8);
+    expect(drawn.ordinal).toBe(9);
+    expect(drawn.type).toBe('event_msg');
+    expect(item.payload.role).toBe('user');
+    expect(item.payload.content[0]!.text).toContain('the plan');
   });
 
   it('does not read its own handoff back in', async () => {
@@ -559,10 +564,74 @@ describe('writing into a Codex session', () => {
 
     expect(records[0]!.type).toBe('session_meta');
     expect(records[0]!.payload.cwd).toBe(CWD);
-    expect(records.map((r) => r.ordinal)).toEqual([0, 1, 2, 3]);
-    expect(records.slice(1).map((r) => r.payload.role)).toEqual(['user', 'user', 'assistant']);
+    // Each turn is a pair, so ordinals advance by two — and stay unique and in order,
+    // which is what they are for.
+    const ordinals = records.map((r) => r.ordinal);
+    expect(ordinals).toEqual([...ordinals].sort((a, b) => a - b));
+    expect(new Set(ordinals).size).toBe(ordinals.length);
+    expect(records.filter((r) => r.type === 'response_item').map((r) => r.payload.role)).toEqual([
+      'user',
+      'user',
+      'assistant',
+    ]);
     expect(await codex.find(CWD, s.sessionId)).not.toBeNull();
     expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
+  });
+
+  it('writes the event the interface draws as well as the one the model reads', async () => {
+    // A Codex rollout carries each turn twice: `response_item` goes back to the API and
+    // `event_msg / item_completed` is what the TUI replays to put the conversation on
+    // screen. Writing only the first produced a session where the model had the handoff
+    // and the window was empty — `codex exec resume` answered from it correctly while
+    // `codex resume` showed nothing.
+    const made = await codex.create(
+      '## Carried over\nthe goal',
+      [
+        { kind: 'user', text: 'what I said', at: '2026-12-03T00:00:00Z', leg: 'l' },
+        { kind: 'agent', text: 'what it replied', at: '2026-12-03T00:01:00Z', leg: 'l' },
+      ],
+      { cwd: CWD },
+    );
+
+    const records = (await fs.readFile(made.path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
+
+    const items = records.filter((r) => r.type === 'response_item');
+    const drawn = records.filter((r) => r.type === 'event_msg');
+    expect(items).toHaveLength(3);
+    expect(drawn).toHaveLength(3);
+
+    const kinds = drawn.map((r) => (r.payload.item as { type: string }).type);
+    expect(kinds).toEqual(['UserMessage', 'UserMessage', 'AgentMessage']);
+
+    // Shaped like the real thing, field for field.
+    const first = drawn[0]!.payload as Record<string, unknown>;
+    expect(first.type).toBe('item_completed');
+    expect(first.thread_id).toBe(made.sessionId);
+    expect(typeof first.turn_id).toBe('string');
+    expect(typeof first.started_at_ms).toBe('number');
+    expect((first.item as { content: { type: string; text: string }[] }).content[0]).toMatchObject({
+      type: 'text',
+      text: expect.stringContaining('the goal'),
+    });
+
+    // Ordinals stay unique across both kinds.
+    const ordinals = records.map((r) => r.ordinal);
+    expect(new Set(ordinals).size).toBe(ordinals.length);
+  });
+
+  it('still counts a turn once when reading what it wrote', async () => {
+    // Writing both kinds and reading both would double every turn. Reading skips
+    // event_msg, which is the whole reason it can be written safely.
+    const made = await codex.create(
+      '## Carried over\ndoc',
+      [{ kind: 'user', text: 'the only turn', at: '2026-12-03T00:00:00Z', leg: 'l' }],
+      { cwd: CWD },
+    );
+    const { events } = await all(codex, CWD, made.sessionId);
+    expect(events.filter((e) => 'text' in e && e.text === 'the only turn')).toHaveLength(1);
   });
 
   it('carries the environment forward in session_meta, or codex refuses the first turn', async () => {

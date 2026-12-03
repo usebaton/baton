@@ -219,7 +219,9 @@ export class CodexAdapter implements Adapter {
 
   async append(session: Session, doc: string, ctx: WriteContext): Promise<{ from: number; to: number }> {
     const last = await lastOrdinal(session.path);
-    const line = `${JSON.stringify(messageLine(marked(doc), last + 1))}\n`;
+    const line = messagePair(marked(doc), last + 1, session.sessionId)
+      .map((r) => `${JSON.stringify(r)}\n`)
+      .join('');
     const st = await fs.stat(session.path);
     await appendPrivate(session.path, line);
     void ctx;
@@ -296,10 +298,14 @@ export class CodexAdapter implements Adapter {
       })}\n`,
     ];
     let ordinal = 1;
-    lines.push(`${JSON.stringify(messageLine(marked(doc), ordinal++))}\n`);
+    const push = (text: string, role: 'user' | 'assistant' = 'user') => {
+      for (const r of messagePair(text, ordinal, sessionId, role)) lines.push(`${JSON.stringify(r)}\n`);
+      ordinal += 2;
+    };
+    push(marked(doc));
     for (const e of tail) {
-      if (e.kind === 'user') lines.push(`${JSON.stringify(messageLine(e.text, ordinal++))}\n`);
-      else if (e.kind === 'agent') lines.push(`${JSON.stringify(messageLine(e.text, ordinal++, 'assistant'))}\n`);
+      if (e.kind === 'user') push(e.text);
+      else if (e.kind === 'agent') push(e.text, 'assistant');
     }
 
     await atomicWrite(file, lines.join(''), FILE_MODE);
@@ -322,6 +328,52 @@ export class CodexAdapter implements Adapter {
     // `codex exec resume` is the non-interactive form; `-` as the prompt means stdin.
     return { bin: 'codex', args: ['exec', 'resume', session.sessionId, '--skip-git-repo-check', '-'] };
   }
+}
+
+/**
+ * The pair of records a message needs: one the model reads, one the interface draws.
+ *
+ * A Codex rollout carries each turn twice. `response_item` is what goes back to the API,
+ * and `event_msg / item_completed` is what the TUI replays to put the conversation on
+ * screen. Writing only the first produces a session where the model has the handoff and
+ * you see an empty window — which is exactly what happened: `codex exec resume` answered
+ * from the carried document correctly while `codex resume` showed nothing at all.
+ *
+ * Reading is the opposite: event_msg is skipped, because taking both would count every
+ * turn twice. The asymmetry is the point — one is the content, the other is a view of it.
+ */
+function messagePair(text: string, ordinal: number, sessionId: string, role: 'user' | 'assistant' = 'user') {
+  const at = new Date().toISOString();
+  const ms = Date.parse(at);
+  return [
+    messageLine(text, ordinal, role),
+    {
+      type: 'event_msg',
+      ordinal: ordinal + 1,
+      timestamp: at,
+      payload: {
+        type: 'item_completed',
+        thread_id: sessionId,
+        turn_id: randomUUID(),
+        started_at_ms: ms,
+        completed_at_ms: ms,
+        item:
+          role === 'user'
+            ? {
+                type: 'UserMessage',
+                id: randomUUID(),
+                client_id: randomUUID(),
+                content: [{ type: 'text', text, text_elements: [] }],
+              }
+            : {
+                type: 'AgentMessage',
+                id: `msg_${randomUUID().replace(/-/g, '')}`,
+                content: [{ type: 'Text', text }],
+                phase: 'final_answer',
+              },
+      },
+    },
+  ];
 }
 
 /**
