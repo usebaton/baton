@@ -197,7 +197,7 @@ function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, stri
   const rows_: [string, string][] = [
     [`baton ${other}${wouldRefuse ? ' --fresh' : ''}`, `carry the ${bold('*')} task into ${other} and open it there`],
     [`baton -s <id> ${other}`, 'carry one of the other sessions instead'],
-    ['baton show', `what baton knows about the ${bold('*')} task`],
+    ['baton show', `the ${bold('*')} task, with full ids and how to resume each one`],
   ];
   const width = Math.max(...rows_.map(([cmd]) => cmd.length));
   for (const [cmd, why] of rows_) out(`  ${bold(cmd.padEnd(width))}   ${dim(why)}`);
@@ -481,13 +481,32 @@ export async function main(argv: readonly string[]): Promise<void> {
           `run ${shortId(run.id)} · ${run.legs.length} session${run.legs.length === 1 ? '' : 's'} · ${run.committed.events} events held`,
         ),
       );
-      // The chain, in the order it happened. Without it you can see a run has two
-      // sessions and still not know which tool started it or which one has it now.
+      /**
+       * The chain, in the order it happened, with the full id and the command that
+       * resumes it in its own tool.
+       *
+       * The full id lives here rather than in the listing because it costs 28 columns a
+       * row, and in an 80- or 100-column terminal that is paid for out of the preview —
+       * the column that tells you which conversation a line is. It has to live
+       * *somewhere*, though, because neither tool takes a prefix: `claude --resume
+       * 48d4c820` says "is not a UUID", and `codex resume 01a1ec93` does something
+       * worse — it starts a brand new session and says nothing. Printing eight
+       * characters with no way to reach the other twenty-eight is how someone ends up
+       * in an empty session wondering where their work went.
+       */
       for (const [i, leg] of run.legs.entries()) {
+        const last = i === run.legs.length - 1;
         const role = leg.seededFrom ? `written by baton from ${leg.seededFrom.tool}` : 'you started this one';
-        out(
-          `  ${i === run.legs.length - 1 ? '└' : '├'} ${leg.tool.padEnd(6)} ${leg.sessionId.slice(0, 8)}  ${dim(role)}`,
-        );
+        const { bin, args } = ctx.adapters[leg.tool].resumeCommand({
+          tool: leg.tool,
+          sessionId: leg.sessionId,
+          path: leg.path,
+          startedAt: leg.startedAt,
+          updatedAt: leg.startedAt,
+          size: 0,
+        });
+        out(`  ${last ? '└' : '├'} ${leg.tool.padEnd(6)} ${dim(role)}`);
+        out(`  ${last ? ' ' : '│'}   ${bold(`${bin} ${args.join(' ')}`)}`);
       }
       out('');
       printLedger(await ctx.store.readLedger(run));

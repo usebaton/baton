@@ -213,13 +213,27 @@ describe('the commands, run for real', () => {
     expect(loose).not.toContain('tracked');
   });
 
-  it('shows the chain of a single run, so you can see which tool has it', async () => {
+  it('shows the chain of a single run, with the full id and how to resume each', async () => {
+    // Neither tool takes a prefix: `claude --resume 48d4c820` says "is not a UUID", and
+    // `codex resume 01a1ec93` starts a brand new session and says nothing at all. The
+    // listing prints eight characters, so the other twenty-eight have to be reachable
+    // somewhere or people end up in an empty session wondering where their work went.
     await seed('c1');
-    await run('codex', '--no-ask', '--no-launch');
+    const handed = await run('codex', '--no-ask', '--no-launch');
+    const codexId = handed.match(/codex resume ([0-9a-f-]{36})/)![1]!;
+
     const text = await run('show');
     expect(text).toContain('2 sessions');
     expect(text).toContain('you started this one');
     expect(text).toContain('written by baton from claude');
+    // Full ids, each next to the command that takes it.
+    expect(text).toContain('claude --resume c1');
+    expect(text).toContain(`codex resume ${codexId}`);
+  });
+
+  it('points at show as the place the full ids are', async () => {
+    await seed('c1');
+    expect(await run('status')).toMatch(/baton show\s+the .* task, with full ids and how to resume each one/);
   });
 
   it('shows the ledger it derived without being asked anything', async () => {
