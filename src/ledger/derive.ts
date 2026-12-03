@@ -58,16 +58,44 @@ export function derive(facts: Facts, edits: readonly string[], by: 'derived' = '
       const file = rel(line.slice(3).replace(/^"|"$/g, ''));
       if (file) status.set(file, code === '??' ? 'new, untracked' : code);
     }
-    const touched = [...new Set([...status.keys(), ...edits.map(rel)])].sort();
-    if (touched.length > 0) {
-      const shown = touched.slice(0, 60).map((p) => {
+    // A path that is still absolute after relativising is outside this repository, and
+    // listing it individually is worse than leaving it out. Measured on a real handoff:
+    // 60 entries, 58 of them absolute — personal notes, a plan file, and files in a
+    // directory that had since been deleted. None of them were part of the task, and
+    // each one read as "this file is in play".
+    const all = [...new Set([...status.keys(), ...edits.map(rel)])];
+    const touched = all.filter((p) => !path.isAbsolute(p)).sort();
+    const elsewhere = all.filter((p) => path.isAbsolute(p));
+
+    if (touched.length > 0 || elsewhere.length > 0) {
+      const shown = touched.slice(0, 40).map((p) => {
         const code = status.get(p);
         return `- ${p}${code ? ` (${code})` : ' (edited earlier, clean now)'}`;
       });
+      const more = touched.length > 40 ? [`…and ${touched.length - 40} more in this repository`] : [];
+      const outside =
+        elsewhere.length > 0
+          ? [
+              '',
+              `${elsewhere.length} file${elsewhere.length === 1 ? '' : 's'} outside this repository ${elsewhere.length === 1 ? 'was' : 'were'} also edited (${[
+                ...new Set(elsewhere.map((p) => path.dirname(p))),
+              ]
+                .slice(0, 4)
+                .join(
+                  ', ',
+                )}${new Set(elsewhere.map((p) => path.dirname(p))).size > 4 ? ', …' : ''}). Not listed: they are not part of this repository's task.`,
+            ]
+          : [];
       add(
         'file',
         'files in play',
-        `${shown.join('\n')}${touched.length > 60 ? `\n…and ${touched.length - 60} more` : ''}\n\nAn untracked file's contents are not in this document — read it from disk.`,
+        [
+          ...shown,
+          ...more,
+          ...outside,
+          '',
+          "An untracked file's contents are not in this document — read it from disk.",
+        ].join('\n'),
       );
     }
   }

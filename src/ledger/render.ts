@@ -69,6 +69,29 @@ export function renderDoc(input: DocInput): string {
 
   parts.push(header(input));
 
+  // Say so when the expensive half of the handoff is missing.
+  //
+  // Without this the document is indistinguishable from one where the outgoing agent was
+  // asked and had nothing to report — and a reader cannot tell "there were no dead ends"
+  // from "nobody was asked". Measured on a real handoff where the interrogation was
+  // skipped because the outgoing session was the live one: the four most valuable
+  // sections were absent and the document said nothing about it.
+  if (!grouped.has('goal') && !grouped.has('deadend')) {
+    parts.push(
+      [
+        '## What is missing from this',
+        '',
+        `${input.from ?? 'The outgoing tool'} was not asked what it knows, so the goal, the acceptance criteria,`,
+        'the decisions and — most importantly — the approaches that were already tried and',
+        'failed are **not** in this document. Everything below is what baton could derive on',
+        'its own from git and from the conversation.',
+        '',
+        'If you hit something that looks like a dead end, it may well be one someone has',
+        'already walked. Ask before committing to it.',
+      ].join('\n'),
+    );
+  }
+
   for (const kind of SECTIONS) {
     const of = grouped.get(kind);
     if (!of || of.length === 0) continue;
@@ -146,12 +169,24 @@ function transcript(tail: readonly Event[]): string {
   return lines.join('\n\n');
 }
 
+/**
+ * Push any markdown heading inside quoted conversation down to level five.
+ *
+ * `##` is baton's own structure in this document. An agent that replied in prose with
+ * its own headings — which is normal — otherwise injects sections into the handoff, and
+ * a reader skimming the outline sees "## 一、你差点踩到的坑" sitting beside "## Files in
+ * play" as though baton had put it there. Measured on a real handoff.
+ */
+function demoteHeadings(text: string): string {
+  return text.replace(/^(#{1,4})(?=\s)/gm, '#####');
+}
+
 function renderTurn(e: Event): string | null {
   switch (e.kind) {
     case 'user':
-      return `**you:** ${e.text}`;
+      return `**you:** ${demoteHeadings(e.text)}`;
     case 'agent':
-      return `**agent:** ${e.text}`;
+      return `**agent:** ${demoteHeadings(e.text)}`;
     case 'call': {
       const { summary, body } = describeCall(e.input);
       return `**tool** \`${e.name}\`${summary ? ` ${summary}` : ''}${body ? `\n${fence(body, 600)}` : ''}`;

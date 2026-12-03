@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Checks } from '../src/handoff/checks.js';
-import { latestTest } from '../src/handoff/checks.js';
+import { latestTest, testCommand } from '../src/handoff/checks.js';
 import { derive, editedFiles, latestCompaction, relativeTo } from '../src/ledger/derive.js';
 import { DOC_MAX, describeCall, fit, renderDoc, renderTranscript } from '../src/ledger/render.js';
 import type { Event } from '../src/model/event.js';
@@ -130,11 +130,43 @@ describe('the handoff document', () => {
     expect(text).not.toContain('**tool** `edit`');
   });
 
+  it('demotes a heading inside quoted conversation, so it is not a section of the document', () => {
+    // An agent that replies in prose with its own headings is normal, and `##` is
+    // baton's own structure here. Measured on a real handoff: the outline showed
+    // "## 一、你差点踩到的坑" beside "## Files in play" as though baton had put it there.
+    const tail = [ev({ kind: 'agent', text: '## My own heading\n\ntext\n\n# Bigger\n\nmore' })];
+    const text = doc({ tail });
+    const sections = [...text.matchAll(/^## (.+)$/gm)].map((m) => m[1]!);
+    // Both of baton's own sections, and nothing the agent's prose introduced.
+    expect(sections).toEqual(['What is missing from this', 'How the conversation ended']);
+    expect(text).toContain('##### My own heading');
+    expect(text).toContain('##### Bigger');
+  });
+
   it('survives a fence inside the content it is fencing', () => {
     const tail = [ev({ kind: 'call', callId: 'c', name: 'Bash', input: 'echo "```"' })];
     const text = doc({ tail });
     const opened = text.match(/^`{4,}/gm);
     expect(opened, 'a longer fence is used so the inner one does not close it').not.toBeNull();
+  });
+});
+
+describe('saying what is missing', () => {
+  it('says the outgoing tool was not asked, when it was not', () => {
+    // Without this the document is indistinguishable from one where the agent was asked
+    // and had nothing to report, and a reader cannot tell "no dead ends existed" from
+    // "nobody was asked".
+    const text = doc({ entries: [entry('state', 'on main, clean', { by: 'derived' })] });
+    expect(text).toContain('What is missing from this');
+    expect(text).toContain('was not asked');
+    expect(text).toContain('already tried');
+  });
+
+  it('says nothing about it once there is a goal or a dead end', () => {
+    expect(doc({ entries: [entry('goal', 'make the lock safe')] })).not.toContain('What is missing');
+    expect(doc({ entries: [entry('deadend', 'the heartbeat', { why: 'shared event loop' })] })).not.toContain(
+      'What is missing',
+    );
   });
 });
 
@@ -228,6 +260,23 @@ describe('derived facts', () => {
     expect(files.text).toContain('read it from disk');
   });
 
+  it('counts files outside the repository instead of listing them', () => {
+    // Measured on a real handoff: 60 entries, 58 of them absolute paths — personal
+    // notes, a plan file, and files in a directory that had since been deleted. None
+    // were part of the task, and each one read as "this file is in play".
+    const files = derive({ git }, [
+      '/Users/me/.claude/plans/some-plan.md',
+      '/Users/me/.claude/projects/x/memory/MEMORY.md',
+      '/elsewhere/gone/README.md',
+      '/proj/app/src/real.ts',
+    ])!.find((e) => e.kind === 'file')!;
+
+    expect(files.text, 'a file inside the repo is listed').toContain('src/real.ts');
+    expect(files.text).not.toContain('/Users/me/.claude/plans/some-plan.md');
+    expect(files.text).toContain('3 files outside this repository');
+    expect(files.text).toContain("not part of this repository's task");
+  });
+
   it('merges a tool call’s absolute path with git’s relative one', () => {
     const files = derive({ git }, ['/proj/app/lock.ts', '/proj/app/old.ts'])!.find((e) => e.kind === 'file')!;
     // One entry for lock.ts, not two under two names.
@@ -286,6 +335,33 @@ describe('reading facts out of the conversation', () => {
       ev({ kind: 'result', callId: 'c1', output: 'built', failed: false }),
     ];
     expect(latestTest(events)).toBeUndefined();
+  });
+
+  it('finds the test command inside a shell block, and only the command', () => {
+    // Measured on a real handoff: an unanchored pattern matched the sed expression below
+    // and recorded the whole 500-character block as "the last test run — passed", which
+    // is wrong three ways over: not a test, not that command, and the outcome belonged
+    // to something else.
+    const block = [
+      'export PATH=/usr/bin:$PATH',
+      'cd ~/baton',
+      `sed -i '' 's/"test": "vitest run"/"test": "vitest run --coverage"/' package.json`,
+      'npx biome check --write src test >/dev/null 2>&1',
+      "npm test 2>&1 | grep -aE 'Test Files|Tests '",
+    ].join('\n');
+    expect(testCommand(JSON.stringify({ command: block }))).toBe("npm test 2>&1 | grep -aE 'Test Files|Tests '");
+    expect(testCommand(JSON.stringify({ command: 'npm run build && npm test -- lock' }))).toBe('npm test -- lock');
+    expect(testCommand(JSON.stringify({ command: 'sudo FOO=1 pytest -k slow' }))).toBe('pytest -k slow');
+    // A mention is not a command.
+    expect(testCommand(JSON.stringify({ command: 'grep -rn "npm test" docs/' }))).toBeUndefined();
+    expect(testCommand(JSON.stringify({ command: 'echo "remember to run vitest"' }))).toBeUndefined();
+    // A regex alternation is not a pipeline. Splitting on `|` yields `vitest\\b`, which
+    // starts with a runner's name; a real handoff recorded "`vitest\\b` — passed".
+    expect(testCommand(JSON.stringify({ command: 'const TEST = /vitest\\b|jest\\b|pytest\\b/;' }))).toBeUndefined();
+    // And with no backslash left in it, which is how the second attempt still failed.
+    expect(testCommand(JSON.stringify({ command: "const T = /npm test|vitest|jest/;" }))).toBeUndefined();
+    // Codex writes the command itself rather than JSON.
+    expect(testCommand('cd app && pnpm test')).toBe('pnpm test');
   });
 
   it('ignores a result whose call it never saw', () => {
