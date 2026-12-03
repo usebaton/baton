@@ -1,5 +1,6 @@
 import { ClaudeAdapter } from './adapters/claude.js';
 import { CodexAdapter } from './adapters/codex.js';
+import { isLive, liveSession } from './adapters/live.js';
 import type { Adapter, Session } from './adapters/types.js';
 import { collectChecks } from './handoff/checks.js';
 import { type Git, gitInfo } from './handoff/git.js';
@@ -263,6 +264,25 @@ export class AlreadyThere extends Error {
   }
 }
 
+/**
+ * Refusing to append to the session this very process is running inside.
+ *
+ * Two writers on one JSONL do not produce an error. Every record stays individually
+ * valid and the file stays parseable; what you get is one conversation that reads as
+ * though two people were taking turns without noticing each other. `--fresh` is the
+ * way to carry the task into that tool without touching the live file.
+ */
+export class SessionLive extends Error {
+  constructor(readonly session: Session) {
+    super(
+      `${session.tool} session ${session.sessionId.slice(0, 8)} is the one you are running in; appending to it would interleave two writers. Use --fresh to carry this task into a new ${session.tool} session instead.`,
+    );
+    this.name = 'SessionLive';
+  }
+}
+
+export { isLive, liveSession };
+
 export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}): Promise<Handoff> {
   const synced = await sync(ctx, {
     ...(opts.tool ? { tool: opts.tool } : {}),
@@ -287,6 +307,8 @@ export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}):
 
     const existing = opts.fresh ? undefined : legFor(run, to);
     const target = existing ? await ctx.adapters[to].find(ctx.cwd, existing.sessionId) : null;
+    // The one session baton must not write to is the one it is running inside.
+    if (target && isLive(target)) throw new SessionLive(target);
 
     const doc = renderDoc({
       run,

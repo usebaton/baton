@@ -133,6 +133,25 @@ the run, because the tag is an HMAC under a key that never leaves the run direct
 a tag-to-plaintext map would collect every credential your agents have ever touched into
 one file worth stealing.
 
+### The one thing patterns cannot do
+
+A credential used as a *bare string* — in a grep pattern, as a positional argument, in a
+test fixture — is indistinguishable from any other quoted text. There is no key naming
+it, no URI around it, no prefix on it. Measured on a real 154 MB session: of 34
+occurrences of a production database password, every single one was of this shape,
+because the session had spent time scrubbing that password out of a repository and was
+therefore passing it to `grep` and `sed` as a search term.
+
+`baton doctor` cannot find these and no detector will. What works is telling baton:
+
+```json
+{ "deny": ["Pw9kR2mXqL7vNb4T", "ghp_0123456789[A-Za-z0-9]+"] }
+```
+
+in `~/.baton/redaction.json`. A `deny` pattern is matched literally, everywhere, with no
+inference — so it catches exactly the positions the inferring rules cannot reach. If you
+know a value is a secret, this is where that knowledge goes.
+
 If something is being redacted that should not be — a local dev password, say — add it to
 `allow` in `~/.baton/redaction.json`. `baton doctor` reports a policy that does not parse,
 because a config typo that silently redacts nothing is the one failure you would not

@@ -196,17 +196,22 @@ describe('the entropy pass', () => {
     ).toBe(dense);
   });
 
-  it('redacts a bare word assigned with = under a secret key, and not one after a colon', () => {
-    // A stated boundary, not an oversight. `env-assignment` is the `=` rule and does not
-    // consult the identifier heuristic, because "one long alphanumeric word" is the shape
-    // of every password ever chosen; the entropy pass, which handles `:`, does consult it.
-    // So a class name in config survives `secret_manager: X` and is redacted in
-    // `secret_manager=X`. Add the value to `allow` if the second form matters to you.
-    const colon = 'secret_manager: GoogleSecretManagerServiceClient';
-    const equals = 'secret_manager=GoogleSecretManagerServiceClient';
-    expect(r({ entropy: 'all' }).text(colon, at).out).toBe(colon);
-    expect(r().text(equals, at).out).not.toBe(equals);
-    expect(r({ allow: ['^GoogleSecretManagerServiceClient$'] }).text(equals, at).out).toBe(equals);
+  it('treats = and : the same under a key that says secret', () => {
+    // The asymmetry here was an accident dressed up as a boundary. A password written
+    // `secret: 'Sup3rS3cretPw99'` fell through both layers: the named rule wanted an `=`,
+    // and the entropy pass measured that value at 3.37 against a 3.8 floor.
+    for (const text of ["secret: 'Sup3rS3cretPw99'", 'secret=Sup3rS3cretPw99', 'api_key : Sup3rS3cretPw99']) {
+      const { out } = r().text(text, at);
+      expect(out, text).not.toContain('Sup3rS3cretPw99');
+      expect(out, text).toContain('[redacted:env-value#');
+    }
+  });
+
+  it('catches a short dense password the entropy floor alone would miss', () => {
+    // Measured from a live session: a real 16-character production password under a key
+    // called `secret`. The floor was 24, so the entropy pass never looked at it.
+    const { out } = r().text("    secret: 'Kq7vMnB2xRtW9zPd',", at);
+    expect(out).not.toContain('Kq7vMnB2xRtW9zPd');
   });
 
   it('is not fooled by a key that merely contains the letters of a secret word', () => {

@@ -8,7 +8,6 @@ import {
   type Where,
   benignValue,
   keySaysSecret,
-  looksBenign,
   shannon,
 } from './patterns.js';
 import { type Policy, compile } from './policy.js';
@@ -125,7 +124,12 @@ export function redactorFor(key: Buffer, policy: Policy): Redactor {
     if (policy.entropy === 'all' || (policy.entropy === 'tools' && where.field !== 'text')) {
       collect(VALUE_POSITION, 'entropy', 'high-entropy', 2, (m, value) => {
         if (!keySaysSecret(m[1] ?? '')) return true;
-        if (benignValue(value) || looksBenign(value)) return true;
+        // benignValue only, deliberately not looksBenign. looksBenign excuses "one long
+        // alphanumeric word", which is the shape of `Pw9kR2mXqL7vNb4T` — a real
+        // production password that sat under a key called `secret` in a live session and
+        // was kept because of exactly that rule. The pass is already gated on the key
+        // declaring the value secret, so the broad heuristic has no job left to do here.
+        if (benignValue(value)) return true;
         return value.length < ENTROPY_LEN || shannon(value) < ENTROPY_MIN;
       });
     }

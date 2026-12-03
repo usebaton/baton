@@ -119,52 +119,64 @@ export function benignValue(secret: string): boolean {
 
 const keyGated = (m: RegExpExecArray, secret: string) => !keySaysSecret(m[1] ?? '') || benignValue(secret);
 
+/**
+ * No leading `\b` on any of these, and that is load-bearing.
+ *
+ * A tool input in a session file is JSON-encoded, so a newline inside it is the two
+ * literal characters `\` and `n`. A JWT written after a heredoc marker therefore arrives
+ * as `<<'EOF'\neyJhbGci…`, the character before `eyJ` is the letter `n`, and `\beyJ`
+ * does not match — so the detector goes quiet on a 332-character live token. Measured in
+ * a real session; the same break applies to every prefix below, `uri-password` included.
+ *
+ * Losing the boundary costs nothing worth keeping: these prefixes are distinctive, and
+ * matching `xnpm_…` as well as `npm_…` over-triggers on nothing that exists.
+ */
 export const DETECTORS: readonly Detector[] = [
   {
     // Keeps the scheme, host, path and username — all of which the next agent needs —
     // and removes only the password.
     name: 'uri-password',
     kind: 'uri-password',
-    re: /\b([a-z][a-z0-9+.-]*):\/\/([^\s:/@]+):([^\s/@]+)@/gi,
+    re: /([a-z][a-z0-9+.-]*):\/\/([^\s:/@]+):([^\s/@]+)@/gi,
     group: 3,
   },
-  { name: 'github-pat', kind: 'github-token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
-  { name: 'github-pat-fine', kind: 'github-token', re: /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g },
-  { name: 'google-oauth', kind: 'google-token', re: /\bya29\.[A-Za-z0-9_-]{20,}/g },
-  { name: 'google-refresh', kind: 'google-token', re: /\b1\/\/0[A-Za-z0-9_-]{20,}/g },
+  { name: 'github-pat', kind: 'github-token', re: /gh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { name: 'github-pat-fine', kind: 'github-token', re: /github_pat_[A-Za-z0-9_]{30,}\b/g },
+  { name: 'google-oauth', kind: 'google-token', re: /ya29\.[A-Za-z0-9_-]{20,}/g },
+  { name: 'google-refresh', kind: 'google-token', re: /1\/\/0[A-Za-z0-9_-]{20,}/g },
   {
     // Three dot-separated base64url segments. Requiring all three matters: a bare `eyJ…`
     // is just base64 JSON and appears in plenty of harmless output.
     name: 'jwt',
     kind: 'jwt',
-    re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+    re: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
   },
-  { name: 'aws-key-id', kind: 'aws-key', re: /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g },
+  { name: 'aws-key-id', kind: 'aws-key', re: /(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g },
   {
     // Gated on the key name on purpose: a bare 40-character base64-ish run also describes
     // a git SHA, a content digest and half the identifiers in a build log.
     name: 'aws-secret',
     kind: 'aws-secret',
-    re: /\baws_secret_access_key\s*[=:]\s*["']?([A-Za-z0-9/+=]{40})["']?/gi,
+    re: /aws_secret_access_key\s*[=:]\s*["']?([A-Za-z0-9/+=]{40})["']?/gi,
     group: 1,
   },
-  { name: 'slack-token', kind: 'slack-token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}/g },
-  { name: 'anthropic-key', kind: 'api-key', re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
-  { name: 'openai-key', kind: 'api-key', re: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/g },
-  { name: 'stripe-key', kind: 'api-key', re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
-  { name: 'gitlab-pat', kind: 'api-key', re: /\bglpat-[A-Za-z0-9_-]{16,}/g },
-  { name: 'npm-token', kind: 'api-key', re: /\bnpm_[A-Za-z0-9]{30,}\b/g },
-  { name: 'google-client-secret', kind: 'api-key', re: /\bGOCSPX-[A-Za-z0-9_-]{20,}/g },
+  { name: 'slack-token', kind: 'slack-token', re: /xox[baprs]-[A-Za-z0-9-]{10,}/g },
+  { name: 'anthropic-key', kind: 'api-key', re: /sk-ant-[A-Za-z0-9_-]{20,}/g },
+  { name: 'openai-key', kind: 'api-key', re: /sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/g },
+  { name: 'stripe-key', kind: 'api-key', re: /(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
+  { name: 'gitlab-pat', kind: 'api-key', re: /glpat-[A-Za-z0-9_-]{16,}/g },
+  { name: 'npm-token', kind: 'api-key', re: /npm_[A-Za-z0-9]{30,}\b/g },
+  { name: 'google-client-secret', kind: 'api-key', re: /GOCSPX-[A-Za-z0-9_-]{20,}/g },
   {
     name: 'auth-header',
     kind: 'auth-header',
-    re: /\b(authorization)\s*:\s*(?:bearer|token|basic)\s+([A-Za-z0-9._~+/=-]{12,})/gi,
+    re: /(authorization)\s*:\s*(?:bearer|token|basic)\s+([A-Za-z0-9._~+/=-]{12,})/gi,
     group: 2,
   },
   {
     name: 'api-key-header',
     kind: 'auth-header',
-    re: /\b(x-api-key|x-auth-token|api-key)\s*:\s*["']?([A-Za-z0-9._~+/=-]{12,})["']?/gi,
+    re: /(x-api-key|x-auth-token|api-key)\s*:\s*["']?([A-Za-z0-9._~+/=-]{12,})["']?/gi,
     group: 2,
   },
   {
@@ -178,7 +190,11 @@ export const DETECTORS: readonly Detector[] = [
      */
     name: 'env-assignment',
     kind: 'env-value',
-    re: /(?:^|[\s+\-,;({[])([A-Za-z_][A-Za-z0-9_.-]{0,60})\s*=\s*(?:"([^"\n]{4,})"|'([^'\n]{4,})'|([^\s"'`;&|]{4,}))/gm,
+    // `=` and `:` alike. The asymmetry was an accident dressed up as a boundary: a
+    // password written `secret: 'Sup3rS3cretPw99'` fell through both layers, because this
+    // rule wanted an `=` and the entropy pass measured that value at 3.37 — under its
+    // 3.8 floor. The key says secret either way.
+    re: /(?:^|[\s+\-,;({[])([A-Za-z_][A-Za-z0-9_.-]{0,60})\s*[=:]\s*(?:"([^"\n]{4,})"|'([^'\n]{4,})'|([^\s"'`;&|]{4,}))/gm,
     group: -1,
     skip: skipStructured,
     reject: keyGated,
@@ -235,18 +251,36 @@ export function looksBenign(s: string): boolean {
   return false;
 }
 
+export const ENTROPY_MIN = 3.8;
+
+/**
+ * Length floor for the entropy pass.
+ *
+ * Twelve, not twenty-four. A real production database password measured in a live
+ * session is sixteen characters, and at twenty-four it was missed entirely even though
+ * it sat under a key literally called `secret`.
+ *
+ * The floor can be this low because the pass is already gated on the key saying secret.
+ * Below twelve the false-positive rate on short values climbs steeply — `password: on`
+ * and its friends — without catching anything a named detector does not.
+ */
+export const ENTROPY_LEN = 12;
+
 /**
  * The entropy pass: a value in a key-value position, where the key says secret.
  *
  * Group 1 is the key and group 2 the value, so the same word-by-word test the named
  * detectors use applies here too — without it `signing_key_rotation_handler: <long name>`
  * and every other identifier containing five letters of "key" lands in the entropy test.
+ *
+ * The floor is interpolated from `ENTROPY_LEN` rather than written into the pattern. It
+ * was written in once, and lowering the constant then changed nothing: the regex kept
+ * its own `{24,}` and the pass went on missing exactly what the new floor was for.
  */
-export const VALUE_POSITION =
-  /(?:^|[\s+\-,;({["'])([A-Za-z_][A-Za-z0-9_.-]{0,60})\s*["']?\s*[=:]\s*["']?([^\s"'`,;&|)}\]]{24,})/gm;
+export const VALUE_POSITION = new RegExp(
+  `(?:^|[\\s+\\-,;({["'])([A-Za-z_][A-Za-z0-9_.-]{0,60})\\s*["']?\\s*[=:]\\s*["']?([^\\s"'\`,;&|)}\\]]{${ENTROPY_LEN},})`,
+  'gm',
+);
 
 /** SECRET_KEY stays in use for the doc: it is the vocabulary the word list above encodes. */
 export const SECRET_KEY_PATTERN = SECRET_KEY;
-
-export const ENTROPY_MIN = 3.8;
-export const ENTROPY_LEN = 24;

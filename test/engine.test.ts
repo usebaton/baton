@@ -4,8 +4,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
+import { isLive, liveSession } from '../src/adapters/live.js';
 import { doctor, prune } from '../src/doctor.js';
-import { AlreadyThere, type Context, handTo, pick, recent, skipPast, sync } from '../src/engine.js';
+import { AlreadyThere, type Context, SessionLive, handTo, pick, recent, skipPast, sync } from '../src/engine.js';
 import { Policy } from '../src/redact/policy.js';
 import { Store } from '../src/store/store.js';
 import { cUser, jsonl, xMessage, xMeta } from './fixtures/native.js';
@@ -143,6 +144,54 @@ describe('handing over', () => {
     await seed('c1');
     const run = (await sync(ctx))!.run;
     expect((await recent(ctx, run, 10)).map((e) => ('text' in e ? e.text : ''))).toEqual(['do the thing']);
+  });
+});
+
+describe('the session baton is running inside', () => {
+  it('reads the id out of the environment, for either tool', () => {
+    // Verified by reading the environment inside each tool, not from documentation.
+    expect(liveSession({ CLAUDE_CODE_SESSION_ID: 'f7e38b82' })).toEqual({ tool: 'claude', sessionId: 'f7e38b82' });
+    expect(liveSession({ CODEX_SESSION_ID: '01a239f2' })).toEqual({ tool: 'codex', sessionId: '01a239f2' });
+    // Codex carries the same value on a second name.
+    expect(liveSession({ CODEX_THREAD_ID: '01a239f2' })).toEqual({ tool: 'codex', sessionId: '01a239f2' });
+    expect(liveSession({})).toBeNull();
+    expect(liveSession({ CLAUDE_CODE_SESSION_ID: '   ' })).toBeNull();
+    expect(isLive({ tool: 'claude', sessionId: 'a' }, { tool: 'claude', sessionId: 'a' })).toBe(true);
+    expect(isLive({ tool: 'claude', sessionId: 'a' }, { tool: 'codex', sessionId: 'a' })).toBe(false);
+    expect(isLive({ tool: 'claude', sessionId: 'a' }, null)).toBe(false);
+  });
+
+  it('refuses to append to it, and names the way round', async () => {
+    // Two writers on one JSONL produce no error. Every record stays valid and the file
+    // stays parseable; what you get is one conversation that reads as though two people
+    // were taking turns without noticing each other.
+    await seed('c1');
+    await handTo(ctx, 'codex');
+
+    process.env.CLAUDE_CODE_SESSION_ID = 'c1';
+    try {
+      await expect(handTo(ctx, 'claude')).rejects.toThrow(SessionLive);
+      await expect(handTo(ctx, 'claude')).rejects.toThrow(/--fresh/);
+      // --fresh writes a new session rather than touching the live one.
+      const fresh = await handTo(ctx, 'claude', { fresh: true });
+      expect(fresh.mode).toBe('fresh');
+      expect(fresh.to.sessionId).not.toBe('c1');
+    } finally {
+      delete process.env.CLAUDE_CODE_SESSION_ID;
+    }
+  });
+
+  it('still hands over to the other tool, which is the safe direction', async () => {
+    // Handing *away* from the live session only reads it. That direction stays open.
+    await seed('c1');
+    process.env.CLAUDE_CODE_SESSION_ID = 'c1';
+    try {
+      const handed = await handTo(ctx, 'codex');
+      expect(handed.mode).toBe('fresh');
+      expect(handed.from?.sessionId).toBe('c1');
+    } finally {
+      delete process.env.CLAUDE_CODE_SESSION_ID;
+    }
   });
 });
 

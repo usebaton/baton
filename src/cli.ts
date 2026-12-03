@@ -6,9 +6,12 @@ import {
   type Context,
   type Handoff,
   type Row,
+  SessionLive,
   TOOLS,
   defaultContext,
   handTo,
+  isLive,
+  liveSession,
   recent,
   skipPast,
   survey,
@@ -126,10 +129,14 @@ function printSurvey(rows: readonly Row[], cwd: string): void {
     tracked.set(row.run.id, [...(tracked.get(row.run.id) ?? []), row]);
   }
 
+  const here = liveSession();
   const line = (row: Row, note = '') => {
     const { session: s } = row;
     const mark = row.active ? bold('*') : ' ';
-    return `  ${mark} ${s.tool.padEnd(6)} ${s.sessionId.slice(0, 8).padEnd(9)} ${size(s.size).padStart(6)}  ${ago(s.updatedAt).padEnd(9)} ${note}`.trimEnd();
+    // Marking the session you are in is not decoration: it is the one baton will refuse
+    // to append to, and knowing that before you type the command saves the refusal.
+    const you = isLive(s, here) ? bold('  ← you are in this one') : '';
+    return `  ${mark} ${s.tool.padEnd(6)} ${s.sessionId.slice(0, 8).padEnd(9)} ${size(s.size).padStart(6)}  ${ago(s.updatedAt).padEnd(9)} ${note}${you}`.trimEnd();
   };
 
   // Runs in the order they were last worked on, so the one you are in is at the top.
@@ -332,7 +339,13 @@ export async function main(argv: readonly string[]): Promise<void> {
         }
 
         let answers: LedgerEntry[] = [];
-        if (opts.ask && first.session.tool !== tool) {
+        if (opts.ask && first.session.tool !== tool && isLive(first.session)) {
+          // Asking it would spawn a second copy of the tool on the session this process
+          // is running inside, and that second copy writes to the same file.
+          note(
+            `baton: not asking ${first.session.tool} — that is the session you are running in. Handing over what baton already knows.`,
+          );
+        } else if (opts.ask && first.session.tool !== tool) {
           const adapter = ctx.adapters[first.session.tool];
           if (await adapter.available()) {
             note(dim(`baton: asking ${first.session.tool} what it knows that the code does not say…`));
@@ -367,6 +380,11 @@ export async function main(argv: readonly string[]): Promise<void> {
             process.exitCode = await launch(bin, args);
           }
         } catch (err) {
+          if (err instanceof SessionLive) {
+            note(`baton: ${err.message}`);
+            process.exitCode = 1;
+            return;
+          }
           if (!(err instanceof AlreadyThere)) throw err;
           out(`The session here is already ${tool} (${err.session.sessionId.slice(0, 8)}). Nothing to hand over.`);
           out(dim(`Resume it with: ${ctx.adapters[tool].resumeCommand(err.session).bin} --resume …`));

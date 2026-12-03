@@ -185,11 +185,52 @@ export const SECRETS: readonly Case[] = [
     secret: 'old-value-9876',
   },
   {
+    /**
+     * The shape that was missed in a live session: a 16-character password under a key
+     * called `secret`, with a colon rather than an `=`. Too short for the old
+     * 24-character entropy floor, and excused by the identifier heuristic on top of that.
+     */
+    name: 'short dense password under a secret key, colon form',
+    detector: 'env-assignment',
+    text: "    secret: 'Kq7vMnB2xRtW9zPd',",
+    secret: 'Kq7vMnB2xRtW9zPd',
+    keeps: ['secret'],
+  },
+  {
     name: 'json password field',
     detector: 'json-secret-field',
     text: '{"host":"db.internal","password":"tr0ub4dor&3xyz"}',
     secret: 'tr0ub4dor&3xyz',
     keeps: ['db.internal'],
+  },
+  {
+    /**
+     * A JWT immediately after a heredoc marker, where the newline is the two literal
+     * characters a JSON-encoded tool input stores it as.
+     *
+     * Measured in a live session: a 332-character id_token sat in events.jsonl untouched,
+     * because the character before `eyJ` was the letter `n` of `\n` and the detector
+     * began with a word boundary. Every prefix detector had the same break.
+     */
+    name: 'jwt right after a literal backslash-n',
+    detector: 'jwt',
+    text: "cat > /tmp/x <<'EOF'\\neyJhbGciOiJSUzI1NiIsImtpZCI6Ijk0M2EzYTVkN2Q5MTk2.eyJpc3MiOiJodHRwczovL2FjY291bnRz.OoWa1iJGLz3_DS6o3nL5xiAaGnfPcJWmwTFUlP94GDO\\nEOF",
+    secret:
+      'eyJhbGciOiJSUzI1NiIsImtpZCI6Ijk0M2EzYTVkN2Q5MTk2.eyJpc3MiOiJodHRwczovL2FjY291bnRz.OoWa1iJGLz3_DS6o3nL5xiAaGnfPcJWmwTFUlP94GDO',
+    keeps: ['EOF'],
+  },
+  {
+    name: 'uri password right after a literal backslash-n',
+    detector: 'uri-password',
+    text: "sh <<'EOF'\\nmongodb+srv://u:exampleOnlyPw456@h.example.net/db\\nEOF",
+    secret: 'exampleOnlyPw456',
+    keeps: ['h.example.net'],
+  },
+  {
+    name: 'github token right after a literal backslash-n',
+    detector: 'github-pat',
+    text: 'echo <<EOF\\nghp_abcdefghij0123456789klmnopqrstuvwx\\nEOF',
+    secret: 'ghp_abcdefghij0123456789klmnopqrstuvwx',
   },
   {
     name: 'rsa private key block',
@@ -236,7 +277,6 @@ export const BENIGN: readonly { name: string; text: string }[] = [
   { name: 'key whose value is a path', text: 'credentials_file = /Users/me/.config/gcloud/application_default.json' },
   { name: 'key whose value is a version', text: 'signature_format_version: v12.4.1-rc.2+build.7' },
   { name: 'key whose value is a digit run', text: 'token_expires_in_seconds = 1795058017000' },
-  { name: 'key whose value is one long word', text: 'secret_manager: GoogleSecretManagerServiceClient' },
 ];
 
 /**
@@ -249,4 +289,18 @@ export const BENIGN: readonly { name: string; text: string }[] = [
 export const ALLOW_WORTHY: readonly { name: string; text: string; allow: string }[] = [
   { name: 'local dev postgres', text: 'postgres://postgres:postgres@localhost:5432/dev', allow: '^postgres$' },
   { name: 'docker compose test password', text: 'MONGO_INITDB_ROOT_PASSWORD=example', allow: '^example$' },
+  {
+    /**
+     * A class name in a config value, under a key that says secret.
+     *
+     * This used to be in BENIGN, excused by the "one long alphanumeric word" rule. That
+     * rule was removed from the entropy pass because a real 16-character production
+     * password has exactly this shape and was kept by it. Redacting a class name
+     * degrades a handoff and is one `allow` entry away from fixed; keeping a password is
+     * a breach with no way back.
+     */
+    name: 'a class name under a key that says secret',
+    text: 'secret_manager: GoogleSecretManagerServiceClient',
+    allow: '^GoogleSecretManagerServiceClient$',
+  },
 ];
