@@ -50,6 +50,8 @@ interface Line {
     input?: string;
     output?: string;
     status?: string;
+    /** session_meta carries fields baton does not model but must carry forward. */
+    [key: string]: unknown;
   };
 }
 
@@ -224,6 +226,46 @@ export class CodexAdapter implements Adapter {
     return { from: st.size, to: st.size + Buffer.byteLength(line, 'utf8') };
   }
 
+  /**
+   * The environment half of `session_meta`, copied from the newest rollout Codex wrote
+   * itself.
+   *
+   * Inherited rather than hardcoded. A synthesized rollout that omits `model_provider`
+   * loads and then refuses on the first turn with `Model provider unavailable — this
+   * chat uses model provider "", which is no longer configured`; hardcoding `"openai"`
+   * fixes that one case and still gets the account id, the CLI version, the originator
+   * and the history mode wrong, and goes stale the next time Codex adds a field.
+   * Copying whatever the user's own Codex last wrote is right by construction.
+   *
+   * Everything here is Codex's own configuration from this machine. The per-session
+   * fields — id, cwd, timestamp, workspace roots — are set fresh by the caller.
+   */
+  private async inheritedMeta(): Promise<Record<string, unknown>> {
+    const CARRY = [
+      'model_provider',
+      'cli_version',
+      'originator',
+      'source',
+      'thread_source',
+      'history_mode',
+      'account_scoped',
+      'creator_account_id',
+      'creator_user_id',
+      'base_instructions',
+    ];
+    for (const file of await this.rollouts()) {
+      const meta = await head(file);
+      const p = meta?.payload as Record<string, unknown> | undefined;
+      // Skip rollouts baton wrote: inheriting from one of those propagates whatever was
+      // wrong with the first one forever.
+      if (!p || p.originator === 'baton' || typeof p.model_provider !== 'string') continue;
+      return Object.fromEntries(CARRY.filter((k) => p[k] !== undefined).map((k) => [k, p[k]]));
+    }
+    // Nothing of Codex's to copy — a machine where it has never run, or only under
+    // baton. These are the observed defaults.
+    return { model_provider: 'openai', originator: 'codex-tui', source: 'cli', thread_source: 'user' };
+  }
+
   async create(doc: string, tail: readonly Event[], ctx: WriteContext): Promise<Session> {
     const now = new Date();
     const sessionId = randomUUID();
@@ -244,13 +286,12 @@ export class CodexAdapter implements Adapter {
         ordinal: 0,
         timestamp: now.toISOString(),
         payload: {
+          ...(await this.inheritedMeta()),
           id: sessionId,
           session_id: sessionId,
           timestamp: now.toISOString(),
           cwd: ctx.cwd,
-          originator: 'baton',
-          source: 'baton',
-          cli_version: 'baton',
+          runtime_workspace_roots: [ctx.cwd],
         },
       })}\n`,
     ];

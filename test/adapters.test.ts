@@ -565,6 +565,67 @@ describe('writing into a Codex session', () => {
     expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
   });
 
+  it('carries the environment forward in session_meta, or codex refuses the first turn', async () => {
+    // A rollout without `model_provider` loads and then fails with
+    //   Model provider unavailable — this chat uses model provider "",
+    //   which is no longer configured
+    // Inherited rather than hardcoded: hardcoding "openai" fixes that one field and
+    // still gets the CLI version, the originator and the history mode wrong, and goes
+    // stale the next time Codex adds one.
+    await putCodex('real-one', [
+      {
+        type: 'session_meta',
+        ordinal: 0,
+        timestamp: '2026-12-02T10:00:00.000Z',
+        payload: {
+          id: 'real-one',
+          session_id: 'real-one',
+          cwd: CWD,
+          model_provider: 'openai',
+          cli_version: '0.172.0',
+          originator: 'codex_cli_rs',
+          source: 'cli',
+          thread_source: 'user',
+          history_mode: 'paginated',
+          creator_user_id: 'user-abc',
+        },
+      },
+      xMessage('user', 'hello', 1),
+    ]);
+
+    const made = await codex.create('doc', [], { cwd: CWD });
+    const meta = JSON.parse((await fs.readFile(made.path, 'utf8')).split('\n')[0]!) as {
+      payload: Record<string, unknown>;
+    };
+    expect(meta.payload).toMatchObject({
+      model_provider: 'openai',
+      cli_version: '0.172.0',
+      originator: 'codex_cli_rs',
+      source: 'cli',
+      thread_source: 'user',
+      history_mode: 'paginated',
+      creator_user_id: 'user-abc',
+    });
+    // The per-session half is fresh, not copied.
+    expect(meta.payload.id).toBe(made.sessionId);
+    expect(meta.payload.session_id).toBe(made.sessionId);
+    expect(meta.payload.cwd).toBe(CWD);
+    expect(meta.payload.runtime_workspace_roots).toEqual([CWD]);
+  });
+
+  it('does not inherit from a rollout baton wrote, which would propagate its own mistake', async () => {
+    const first = await codex.create('doc', [], { cwd: CWD });
+    const second = await codex.create('doc', [], { cwd: CWD });
+    for (const s of [first, second]) {
+      const meta = JSON.parse((await fs.readFile(s.path, 'utf8')).split('\n')[0]!) as {
+        payload: Record<string, unknown>;
+      };
+      // With nothing of Codex's to copy, the observed defaults — never a blank provider.
+      expect(meta.payload.model_provider).toBe('openai');
+      expect(meta.payload.originator).not.toBe('baton');
+    }
+  });
+
   it('writes no message id, because the API rejects one it did not issue', async () => {
     // Found by resuming a baton-written rollout for real. Every message in a rollout
     // Codex wrote itself carries an id, which makes it look required; those ids came
