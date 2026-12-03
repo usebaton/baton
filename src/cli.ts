@@ -313,11 +313,18 @@ async function resolveRun(ctx: Context, g: Globals, named?: string) {
   if (want) {
     const run = await runNamed(ctx, want);
     if (run) return run;
-    const here = (await ctx.store.forCwd(ctx.cwd)).map((r) => shortId(r.id));
+    // List what could have been named, which is runs *and* sessions. The previous
+    // message suggested naming a session id to someone who had just named one.
+    const runs = (await ctx.store.forCwd(ctx.cwd)).map((r) => shortId(r.id));
+    const sessions = (await survey(ctx)).map((r) => r.session.sessionId.slice(0, 8));
+    const parts = [
+      runs.length > 0 ? `runs: ${runs.join(', ')}` : '',
+      sessions.length > 0 ? `sessions: ${sessions.join(', ')}` : '',
+    ].filter(Boolean);
     throw new Error(
-      here.length === 0
-        ? `nothing matches ${want} — baton is not tracking anything in ${ctx.cwd} yet`
-        : `nothing matches ${want}. Runs here: ${here.join(', ')} (or name a session id)`,
+      parts.length === 0
+        ? `nothing matches ${want} — there are no sessions in ${ctx.cwd}`
+        : `nothing matches ${want} in ${ctx.cwd}. Here are the ${parts.join('; ')}`,
     );
   }
   const result = await sync(ctx, g.session ? { session: g.session } : undefined);

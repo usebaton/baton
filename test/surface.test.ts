@@ -173,6 +173,25 @@ describe('show', () => {
     await expect(run('show', 'deadbeef')).rejects.toThrow(/nothing matches deadbeef/);
   });
 
+  it('takes a session baton has never imported, which is most of the listing', async () => {
+    // The assertions above all ran after something had already created a run, which is
+    // exactly the state the first use of the tool is not in. Named cold, an untracked
+    // session failed — and the error suggested naming a session id to someone who just
+    // had. `baton -s <id> show` worked the whole time, which made it worse: the spelling
+    // nobody types was the one that worked.
+    await seed('never-seen');
+    expect(await fs.readdir(path.join(process.env.BATON_HOME!, 'runs')).catch(() => [])).toEqual([]);
+    expect(await run('show', 'never-se')).toContain('task never-seen');
+  });
+
+  it('names both runs and sessions when nothing matches', async () => {
+    await seed('c1');
+    await run('show');
+    const err = await run('show', 'zzzz').catch((e: Error) => e.message);
+    expect(err).toContain('runs:');
+    expect(err).toContain('sessions: c1');
+  });
+
   it('prints the chain with a full id and the command that resumes it', async () => {
     await seed('c1');
     const text = await run('show');

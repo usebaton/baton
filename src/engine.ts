@@ -294,6 +294,17 @@ export async function runNamed(ctx: Context, id: string): Promise<Run | null> {
   for (const run of await ctx.store.forCwd(ctx.cwd)) {
     if (run.legs.some((l) => l.sessionId.startsWith(id))) return run;
   }
+  // A session baton has not imported yet, which is what most rows in the listing are.
+  // Without this, naming one of them failed — and the error said "or name a session id"
+  // to someone who had just done exactly that. Importing it here is the same thing a
+  // bare `baton show` does for the newest session; there is no reason the spelling with
+  // an id in it should be the one that refuses.
+  for (const row of await survey(ctx)) {
+    if (!row.run && row.session.sessionId.startsWith(id)) {
+      const synced = await sync(ctx, { session: row.session.sessionId });
+      if (synced) return synced.run;
+    }
+  }
   return byRun;
 }
 
