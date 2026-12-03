@@ -186,6 +186,45 @@ describe('reading a Claude session', () => {
   });
 });
 
+describe('finding a session by what the listing printed', () => {
+  it('accepts the eight characters the listing shows', async () => {
+    // The listing prints eight characters and then says to run `baton -s <id> …`. If
+    // that cannot be pasted back, the output is telling you to do something that fails.
+    await putClaude('48d4c820-7f1a-4b2c-9d3e-5a6b7c8d9e0f', [cUser('hello', { uuid: 'u1' })]);
+    await putCodex('01a230f0-aaaa-bbbb-cccc-ddddeeeeffff', [
+      xMeta('01a230f0-aaaa-bbbb-cccc-ddddeeeeffff'),
+      xMessage('user', 'hi', 1),
+    ]);
+
+    expect((await claude.find(CWD, '48d4c820'))?.sessionId).toBe('48d4c820-7f1a-4b2c-9d3e-5a6b7c8d9e0f');
+    expect((await codex.find(CWD, '01a230f0'))?.sessionId).toBe('01a230f0-aaaa-bbbb-cccc-ddddeeeeffff');
+    // The full id still works.
+    expect((await claude.find(CWD, '48d4c820-7f1a-4b2c-9d3e-5a6b7c8d9e0f'))?.sessionId).toBe(
+      '48d4c820-7f1a-4b2c-9d3e-5a6b7c8d9e0f',
+    );
+  });
+
+  it('refuses an ambiguous prefix rather than picking one', async () => {
+    // Acting on a different conversation than the one asked for is noticed several
+    // turns later, if at all.
+    await putClaude('48d4c820-aaaa-1111-2222-333344445555', [cUser('one', { uuid: 'u1' })]);
+    await putClaude('48d4c820-bbbb-1111-2222-333344445555', [cUser('two', { uuid: 'u2' })]);
+    await expect(claude.find(CWD, '48d4c820')).rejects.toThrow(/matches 2 sessions/);
+  });
+
+  it('is nothing at all for a prefix that matches nothing', async () => {
+    await putClaude('48d4c820-7f1a-4b2c-9d3e-5a6b7c8d9e0f', [cUser('hello', { uuid: 'u1' })]);
+    expect(await claude.find(CWD, 'deadbeef')).toBeNull();
+    expect(await codex.find(CWD, 'deadbeef')).toBeNull();
+  });
+
+  it('does not let a rollout timestamp pass for a session id', async () => {
+    // A rollout filename starts with a timestamp, so an unanchored match can hit that.
+    await putCodex('01a230f0-aaaa-bbbb-cccc-ddddeeeeffff', [xMeta('01a230f0-aaaa-bbbb-cccc-ddddeeeeffff')]);
+    expect(await codex.find(CWD, '2026-12-02')).toBeNull();
+  });
+});
+
 describe('the one-line preview', () => {
   it('is the most recent thing you typed, not the first', async () => {
     // The first turn is actively misleading on a long session. Measured on the 154 MB

@@ -69,7 +69,15 @@ export async function pick(ctx: Context, want?: { tool?: Tool; session?: string 
       const s = await ctx.adapters[tool].find(ctx.cwd, want.session);
       if (s) return s;
     }
-    throw new Error(`no session ${want.session} for ${ctx.cwd}`);
+    // Name what is here. The id was almost certainly copied out of `baton status`, so
+    // either it is for another directory or it has a typo, and both are one glance away
+    // from being obvious once the actual ids are on screen.
+    const here = (await survey(ctx)).map((r) => `${r.session.tool} ${r.session.sessionId.slice(0, 8)}`);
+    throw new Error(
+      here.length === 0
+        ? `no session ${want.session} in ${ctx.cwd}, which has no sessions at all`
+        : `no session ${want.session} in ${ctx.cwd}. Sessions here: ${here.join(', ')}`,
+    );
   }
   const rows = await survey(ctx);
   const of = want?.tool ? rows.filter((r) => r.session.tool === want.tool) : rows;

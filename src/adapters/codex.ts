@@ -13,7 +13,7 @@ import {
   sizeOf,
   tailLines,
 } from '../store/paths.js';
-import { onPath, summarise } from './claude.js';
+import { Ambiguous, onPath, summarise } from './claude.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
 import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
@@ -103,14 +103,23 @@ export class CodexAdapter implements Adapter {
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  /** A session by its id, or by any prefix of it that names exactly one. */
   async find(cwd: string, sessionId: string): Promise<Session | null> {
     const match = await Cwd.of(cwd);
+    const found: Session[] = [];
     for (const file of await this.rollouts()) {
-      if (!file.includes(sessionId)) continue;
+      // Anchored at the id, not anywhere in the path: a rollout's filename starts with a
+      // timestamp, and an unanchored match can hit that instead.
+      if (!path.basename(file).includes(`-${sessionId}`)) continue;
       const s = await this.describe(file, cwd, match);
-      if (s) return s;
+      if (s?.sessionId.startsWith(sessionId)) found.push(s);
     }
-    return null;
+    if (found.length > 1)
+      throw new Ambiguous(
+        sessionId,
+        found.map((s) => s.sessionId),
+      );
+    return found[0] ?? null;
   }
 
   private async describe(file: string, cwd: string, known?: Cwd): Promise<Session | null> {

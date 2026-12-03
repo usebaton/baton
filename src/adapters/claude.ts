@@ -146,10 +146,21 @@ export class ClaudeAdapter implements Adapter {
     return out;
   }
 
+  /**
+   * A session by its id, or by any prefix of it that names exactly one.
+   *
+   * Prefixes are not a convenience. The listing prints eight characters and then tells
+   * you to run `baton -s <id> …`, so requiring the full uuid means the output cannot be
+   * pasted into the command the same output just suggested. Codex happened to work
+   * because its lookup matched substrings; Claude built a filename and looked for
+   * `48d4c820.jsonl`, which does not exist.
+   */
   async find(cwd: string, sessionId: string): Promise<Session | null> {
     const { dirs, match } = await this.dirsFor(cwd);
     for (const dir of dirs) {
-      const full = path.join(dir, `${sessionId}.jsonl`);
+      const named = await resolveName(dir, sessionId);
+      if (!named) continue;
+      const full = path.join(dir, named);
       const st = await fs.stat(full).catch(() => null);
       if (!st?.isFile()) continue;
       const { record } = await readHead(full);
@@ -157,7 +168,7 @@ export class ClaudeAdapter implements Adapter {
       const preview = await latestTurn(full);
       return {
         tool: 'claude',
-        sessionId,
+        sessionId: named.slice(0, -'.jsonl'.length),
         path: full,
         startedAt: record.timestamp ?? st.birthtime.toISOString(),
         updatedAt: st.mtime.toISOString(),
@@ -356,6 +367,36 @@ function assistantRecord(text: string, sessionId: string, ctx: WriteContext, par
     isSidechain: false,
     message: { role: 'assistant' as const, content: [{ type: 'text' as const, text }] },
   };
+}
+
+/**
+ * The file in `dir` for this id: the exact one, or the only one starting with it.
+ *
+ * Ambiguity throws rather than picking. Acting on a different conversation than the one
+ * asked for is the kind of mistake that is noticed several turns later.
+ */
+async function resolveName(dir: string, sessionId: string): Promise<string | null> {
+  const exact = `${sessionId}.jsonl`;
+  if (await exists(path.join(dir, exact))) return exact;
+  const hits = (await fs.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.jsonl') && n.startsWith(sessionId));
+  if (hits.length === 1) return hits[0]!;
+  if (hits.length > 1)
+    throw new Ambiguous(
+      sessionId,
+      hits.map((n) => n.slice(0, -'.jsonl'.length)),
+    );
+  return null;
+}
+
+/** More than one session starts with that prefix. */
+export class Ambiguous extends Error {
+  constructor(
+    readonly prefix: string,
+    readonly matches: string[],
+  ) {
+    super(`${prefix} matches ${matches.length} sessions: ${matches.map((m) => m.slice(0, 12)).join(', ')}`);
+    this.name = 'Ambiguous';
+  }
 }
 
 /** The first record carrying a `cwd`, which is how a candidate file is verified. */
