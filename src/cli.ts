@@ -24,7 +24,20 @@ import { read as readReceipt } from './redact/receipt.js';
 const out = (s = '') => process.stdout.write(`${s}\n`);
 const note = (s: string) => process.stderr.write(`${s}\n`);
 
-const VERBS = new Set(['ls', 'note', 'show', 'log', 'doc', 'forget', 'prune', 'doctor', 'redactions', 'help']);
+const VERBS = new Set([
+  'ls',
+  'status',
+  'st',
+  'note',
+  'show',
+  'log',
+  'doc',
+  'forget',
+  'prune',
+  'doctor',
+  'redactions',
+  'help',
+]);
 const isTool = (s: string): s is Tool => (TOOLS as readonly string[]).includes(s);
 
 /**
@@ -84,6 +97,16 @@ function size(bytes: number): string {
   return `${(bytes / (1 << 20)).toFixed(1)}M`;
 }
 
+/**
+ * Group the listing by run, because the question it has to answer is "which of these
+ * belong together".
+ *
+ * A flat list cannot answer it. Printing the run id at the end of each line is
+ * technically complete and useless in practice: with two runs and four sessions you are
+ * matching hex strings by eye, and the one thing you came to find out — which Codex
+ * session is carrying the same task as which Claude session — is the thing you have to
+ * work out yourself.
+ */
 function printSurvey(rows: readonly Row[], cwd: string): void {
   if (rows.length === 0) {
     out(`No Claude Code or Codex sessions for ${cwd}.`);
@@ -92,23 +115,59 @@ function printSurvey(rows: readonly Row[], cwd: string): void {
     return;
   }
   out(`${rows.length} session${rows.length === 1 ? '' : 's'} in ${cwd}`);
-  out('');
+
+  const tracked = new Map<string, Row[]>();
+  const loose: Row[] = [];
   for (const row of rows) {
-    const { session: s, run } = row;
-    const mark = row.active ? bold('*') : ' ';
-    const id = s.sessionId.slice(0, 8);
-    const runLabel = run ? `run ${shortId(run.id)}` : dim('not tracked');
-    const legs = run && run.legs.length > 1 ? dim(` · ${run.legs.length} legs`) : '';
-    out(
-      `${mark} ${s.tool.padEnd(6)} ${id}  ${ago(s.updatedAt).padEnd(9)} ${size(s.size).padStart(6)}  ${runLabel}${legs}`,
-    );
-    if (run) out(`    ${dim(run.title)}`);
+    if (!row.run) {
+      loose.push(row);
+      continue;
+    }
+    tracked.set(row.run.id, [...(tracked.get(row.run.id) ?? []), row]);
   }
+
+  const line = (row: Row, note = '') => {
+    const { session: s } = row;
+    const mark = row.active ? bold('*') : ' ';
+    return `  ${mark} ${s.tool.padEnd(6)} ${s.sessionId.slice(0, 8).padEnd(9)} ${size(s.size).padStart(6)}  ${ago(s.updatedAt).padEnd(9)} ${note}`;
+  };
+
+  // Runs in the order they were last worked on, so the one you are in is at the top.
+  const groups = [...tracked.values()].sort((a, b) => newest(b).localeCompare(newest(a)));
+  for (const group of groups) {
+    const run = group[0]!.run!;
+    out('');
+    out(`${bold(`run ${shortId(run.id)}`)}  ${run.title}`);
+    // Leg order, not file order: the chain reads top to bottom as it happened.
+    const ordered = run.legs
+      .map((leg) => group.find((r) => r.session.tool === leg.tool && r.session.sessionId === leg.sessionId))
+      .filter((r): r is Row => r !== undefined);
+    for (const row of [...ordered, ...group.filter((r) => !ordered.includes(r))]) {
+      const leg = run.legs.find((l) => l.tool === row.session.tool && l.sessionId === row.session.sessionId);
+      out(line(row, dim(leg?.seededFrom ? `written by baton from ${leg.seededFrom.tool}` : 'you started this one')));
+    }
+  }
+
+  if (loose.length > 0) {
+    out('');
+    out(dim('not part of any run yet'));
+    for (const row of loose) out(line(row));
+  }
+
   out('');
   const active = rows.find((r) => r.active)!;
   const other = TOOLS.find((t) => t !== active.session.tool)!;
-  out(`${dim('*')} is the one a bare command acts on. Hand it over with ${bold(`baton ${other}`)},`);
-  out(`or act on a specific one with ${bold(`baton -s <session> ${other}`)}.`);
+  out(`${dim('*')} is where a bare command acts. Hand that task over with ${bold(`baton ${other}`)},`);
+  out(`or pick another with ${bold(`baton -s <session> ${other}`)}.`);
+  if (groups.some((g) => g.length > 1)) {
+    // The reassurance worth printing: handing back and forth does not keep adding
+    // sessions. Each tool gets one per run, and after that it is appended to.
+    out(dim('Sessions under one run are one task. Handing over moves between them; a third is never started.'));
+  }
+}
+
+function newest(group: readonly Row[]): string {
+  return group.reduce((best, r) => (r.session.updatedAt > best ? r.session.updatedAt : best), '');
 }
 
 function printHandoff(h: Handoff, launched: boolean): void {
@@ -236,7 +295,8 @@ export async function main(argv: readonly string[]): Promise<void> {
 
   program
     .command('ls', { isDefault: true })
-    .description('show every session in this directory and the run each belongs to')
+    .aliases(['status', 'st'])
+    .description('show every session in this directory, grouped by the task each belongs to')
     .action(async () => {
       const ctx = contextFrom(program.opts());
       printSurvey(await survey(ctx), ctx.cwd);
@@ -353,6 +413,14 @@ export async function main(argv: readonly string[]): Promise<void> {
           `run ${shortId(run.id)} · ${run.legs.length} session${run.legs.length === 1 ? '' : 's'} · ${run.committed.events} events held`,
         ),
       );
+      // The chain, in the order it happened. Without it you can see a run has two
+      // sessions and still not know which tool started it or which one has it now.
+      for (const [i, leg] of run.legs.entries()) {
+        const role = leg.seededFrom ? `written by baton from ${leg.seededFrom.tool}` : 'you started this one';
+        out(
+          `  ${i === run.legs.length - 1 ? '└' : '├'} ${leg.tool.padEnd(6)} ${leg.sessionId.slice(0, 8)}  ${dim(role)}`,
+        );
+      }
       out('');
       printLedger(await ctx.store.readLedger(run));
     });

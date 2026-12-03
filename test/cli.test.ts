@@ -17,7 +17,20 @@ describe('a bare tool name means hand it over', () => {
   });
 
   it('leaves every real verb alone', () => {
-    for (const verb of ['ls', 'note', 'show', 'log', 'doc', 'forget', 'prune', 'doctor', 'redactions', 'help']) {
+    for (const verb of [
+      'ls',
+      'status',
+      'st',
+      'note',
+      'show',
+      'log',
+      'doc',
+      'forget',
+      'prune',
+      'doctor',
+      'redactions',
+      'help',
+    ]) {
       expect(rewrite(verb), verb).toEqual([verb]);
       expect(rewrite('-C', '/p', verb), verb).toEqual(['-C', '/p', verb]);
     }
@@ -148,8 +161,62 @@ describe('the commands, run for real', () => {
     expect(text).toContain('1 session in');
     expect(text).toContain('claude');
     expect(text).toContain('c1');
-    expect(text).toContain('not tracked');
+    expect(text).toContain('not part of any run yet');
     expect(text).toContain('baton codex');
+  });
+
+  it('answers to status and st, which is what people type', async () => {
+    await seed();
+    for (const verb of ['status', 'st']) expect(await run(verb), verb).toContain('1 session in');
+  });
+
+  it('groups sessions by the task they belong to, not by file order', async () => {
+    // The question a listing has to answer is "which of these belong together". A flat
+    // list with the run id at the end of each line is technically complete and leaves
+    // you matching hex strings by eye.
+    await seed('taskA');
+    await new Promise((r) => setTimeout(r, 10));
+    await seed('taskB');
+    await run('-s', 'taskA', 'codex', '--no-ask', '--no-launch');
+    await run('-s', 'taskB', 'codex', '--no-ask', '--no-launch');
+
+    const text = await run('status');
+    const lines = text.split('\n');
+    const headings = lines.filter((l) => l.startsWith('run ')).length;
+    expect(headings, 'one heading per run').toBe(2);
+
+    // Each run's claude and codex session sit together, under their own heading.
+    const blocks = text.split(/^run /m).slice(1);
+    expect(blocks).toHaveLength(2);
+    for (const block of blocks) {
+      expect(block).toContain('claude');
+      expect(block).toContain('codex');
+      expect(block).toContain('you started this one');
+      expect(block).toContain('written by baton from claude');
+    }
+    // And the reassurance that answers "does this keep adding sessions".
+    expect(text).toContain('a third is never started');
+  });
+
+  it('puts a session baton has never seen under its own heading', async () => {
+    await seed('tracked');
+    await run('-s', 'tracked', 'codex', '--no-ask', '--no-launch');
+    await seed('never-seen');
+
+    const text = await run('status');
+    expect(text).toContain('not part of any run yet');
+    const loose = text.slice(text.indexOf('not part of any run yet'));
+    expect(loose).toContain('never-se');
+    expect(loose).not.toContain('tracked');
+  });
+
+  it('shows the chain of a single run, so you can see which tool has it', async () => {
+    await seed('c1');
+    await run('codex', '--no-ask', '--no-launch');
+    const text = await run('show');
+    expect(text).toContain('2 sessions');
+    expect(text).toContain('you started this one');
+    expect(text).toContain('written by baton from claude');
   });
 
   it('shows the ledger it derived without being asked anything', async () => {
@@ -220,7 +287,7 @@ describe('the commands, run for real', () => {
 
     expect(await run('forget', '--yes')).toContain('Forgot run');
     const after = await run();
-    expect(after).toContain('not tracked');
+    expect(after).toContain('not part of any run yet');
   });
 
   it('reports a clean store, and repairs a loose mode when asked', async () => {

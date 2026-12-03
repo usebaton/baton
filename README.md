@@ -11,13 +11,16 @@ back with it.
 $ baton
 3 sessions in /Users/me/project
 
-* claude a1ddb644  2m ago    151.8M  run 6f94c0b · 2 legs
-    make the lock safe against a suspended holder
-  claude 3b651fb6  4h ago     48.3M  not tracked
-  codex  01a216d2  2d ago      154K  run 6f94c0b · 2 legs
+run 6f94c0b  make the lock safe against a suspended holder
+  * claude a1ddb644  151.8M  2m ago    you started this one
+    codex  01a216d2    154K  2d ago    written by baton from claude
 
-* is the one a bare command acts on. Hand it over with baton codex,
-or act on a specific one with baton -s <session> codex.
+not part of any run yet
+    claude 3b651fb6   48.3M  4h ago
+
+* is where a bare command acts. Hand that task over with baton codex,
+or pick another with baton -s <session> codex.
+Sessions under one run are one task. Handing over moves between them; a third is never started.
 
 $ baton codex
 baton: asking claude what it knows that the code does not say…
@@ -39,9 +42,9 @@ Everything lives in `~/.baton`, owned by you and readable only by you.
 
 | | |
 |---|---|
-| `baton` | every session in this directory, and the run each belongs to |
+| `baton` (or `baton status`) | every session in this directory, grouped by the task each belongs to |
 | `baton codex` / `baton claude` | hand the task over and pick it up there |
-| `baton show` | the ledger: what the task is, what was decided, what did not work |
+| `baton show` | one task: its session chain, and the ledger — what it is, what was decided, what did not work |
 | `baton note "…"` | add something to the ledger yourself |
 | `baton log` | the end of the conversation, as baton holds it |
 | `baton doc codex` | print the document that *would* be handed over, and write nothing |
@@ -95,7 +98,13 @@ of sessions — not a directory. Two terminals in one repo are two runs and stay
 A directory-keyed design folds them together: whichever session was touched last gets
 adopted, and from then on every handoff carries both conversations.
 
-`baton` lists every session it can see; `-s <session>` acts on a specific one.
+`baton` groups what it can see by task, so which Codex session is carrying the same work
+as which Claude session is something you read rather than work out. `-s <session>` acts on
+a specific one.
+
+Each tool gets **one** session per task. The first handoff to Codex writes one; every
+handoff after that appends to it. So a task that bounces back and forth ten times still
+has exactly two sessions, and both keep working under their own tool's `--resume`.
 
 ## Secrets
 
