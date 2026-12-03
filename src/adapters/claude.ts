@@ -3,7 +3,16 @@ import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { type Event, type Raw, type Tool, clip } from '../model/event.js';
-import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
+import {
+  FILE_MODE,
+  appendPrivate,
+  atomicWrite,
+  eachLine,
+  exists,
+  mkdirPrivate,
+  sizeOf,
+  tailLines,
+} from '../store/paths.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
 import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
@@ -120,9 +129,10 @@ export class ClaudeAdapter implements Adapter {
     const out: Session[] = [];
     for (const { name, full, st } of live) {
       if (out.length >= limit) break;
-      const { record, preview } = await readHead(full);
+      const { record } = await readHead(full);
       // The directory name is ambiguous by construction; the record is not.
       if (!record || !(await match.matches(record.cwd))) continue;
+      const preview = await latestTurn(full);
       out.push({
         tool: 'claude',
         sessionId: name.slice(0, -'.jsonl'.length),
@@ -142,8 +152,9 @@ export class ClaudeAdapter implements Adapter {
       const full = path.join(dir, `${sessionId}.jsonl`);
       const st = await fs.stat(full).catch(() => null);
       if (!st?.isFile()) continue;
-      const { record, preview } = await readHead(full);
+      const { record } = await readHead(full);
       if (!record || !(await match.matches(record.cwd))) continue;
+      const preview = await latestTurn(full);
       return {
         tool: 'claude',
         sessionId,
@@ -347,34 +358,20 @@ function assistantRecord(text: string, sessionId: string, ctx: WriteContext, par
   };
 }
 
-/**
- * The head of a session: the first record carrying a `cwd`, which is how a candidate file
- * is verified, and the first thing you actually typed, which is how you recognise it.
- *
- * One bounded pass for both. The alternative — a second read to find the opening turn —
- * would be a second walk into a file that can be 150 MB.
- */
-async function readHead(file: string): Promise<{ record: Record_ | null; preview?: string }> {
+/** The first record carrying a `cwd`, which is how a candidate file is verified. */
+async function readHead(file: string): Promise<{ record: Record_ | null }> {
   let record: Record_ | null = null;
-  let preview: string | undefined;
   let seen = 0;
   await eachLine(file, 0, (line) => {
-    if ((record && preview) || seen++ > 300) return;
-    let r: Record_;
+    if (record || seen++ > 300) return;
     try {
-      r = JSON.parse(line) as Record_;
+      const r = JSON.parse(line) as Record_;
+      if (r.cwd) record = r;
     } catch {
-      return;
+      /* keep looking */
     }
-    if (!record && r.cwd) record = r;
-    if (preview || r.type !== 'user' || r.isSidechain || r.isMeta || r.isCompactSummary) return;
-    const content = r.message?.content;
-    // A tool result also arrives as a user record; it is not something you said.
-    if (Array.isArray(content) && content.some((b) => (b as Block)?.type === 'tool_result')) return;
-    const text = stripInjected(textOf(content));
-    if (text && !isCarried(text)) preview = summarise(text);
   }).catch(() => 0);
-  return { record, ...(preview === undefined ? {} : { preview }) };
+  return { record };
 }
 
 /**
@@ -409,6 +406,36 @@ function wide(ch: string): boolean {
     (c >= 0xffe0 && c <= 0xffe6) ||
     (c >= 0x1f300 && c <= 0x1f64f)
   );
+}
+
+/**
+ * The last thing you typed, found by walking back from the end of the file.
+ *
+ * The window grows rather than being one large read, because the common case is that
+ * your last turn is within a few kilobytes of the end, and the uncommon case — a tail
+ * made entirely of one enormous tool result — should not make every listing pay for it.
+ */
+async function latestTurn(file: string): Promise<string | undefined> {
+  for (const budget of [64 << 10, 1 << 20, 16 << 20]) {
+    const lines = await tailLines(file, 4000, budget);
+    for (const line of [...lines].reverse()) {
+      let r: Record_;
+      try {
+        r = JSON.parse(line) as Record_;
+      } catch {
+        continue;
+      }
+      if (r.type !== 'user' || r.isSidechain || r.isMeta || r.isCompactSummary) continue;
+      const content = r.message?.content;
+      // A tool result arrives as a user record and is not something you said.
+      if (Array.isArray(content) && content.some((b) => (b as Block)?.type === 'tool_result')) continue;
+      const text = stripInjected(textOf(content));
+      if (text && !isCarried(text)) return summarise(text);
+    }
+    // The whole file was inside that window, so a wider one holds nothing new.
+    if ((await sizeOf(file)) <= budget) break;
+  }
+  return undefined;
 }
 
 async function lastRecord(file: string): Promise<Record_ | null> {

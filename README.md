@@ -16,7 +16,7 @@ run 6f94c0b  make the lock safe against a suspended holder
     codex  01a216d2    154K  2d ago    written by baton from claude
 
 not part of any run yet
-    claude 3b651fb6   48.3M  4h ago   “add the CSV export to the reports page”
+    claude 3b651fb6   48.3M  4h ago   “now check the CSV export handles an empty range”
 
 * is where a bare command acts. Hand that task over with baton codex,
 or pick another with baton -s <session> codex.
@@ -101,6 +101,13 @@ adopted, and from then on every handoff carries both conversations.
 `baton` groups what it can see by task, so which Codex session is carrying the same work
 as which Claude session is something you read rather than work out. `-s <session>` acts on
 a specific one.
+
+Each line quotes **the last thing you typed** in that session, which is how you tell two
+of them apart. The latest turn rather than the first, because the first is misleading on
+exactly the sessions where you need the help: the 154 MB session this was written in
+opened by asking for work logs from GitHub commits, weeks before any of this existed. It
+is read from the end of the file, so listing a 154 MB session costs the same as a 154 KB
+one.
 
 Each tool gets **one** session per task. The first handoff to Codex writes one; every
 handoff after that appends to it. So a task that bounces back and forth ten times still

@@ -3,7 +3,16 @@ import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { type Event, type Raw, type Tool, clip } from '../model/event.js';
-import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
+import {
+  FILE_MODE,
+  appendPrivate,
+  atomicWrite,
+  eachLine,
+  exists,
+  mkdirPrivate,
+  sizeOf,
+  tailLines,
+} from '../store/paths.js';
 import { onPath, summarise } from './claude.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
@@ -107,11 +116,12 @@ export class CodexAdapter implements Adapter {
   private async describe(file: string, cwd: string, known?: Cwd): Promise<Session | null> {
     const st = await fs.stat(file).catch(() => null);
     if (!st?.isFile() || st.size === 0) return null;
-    const { meta, preview } = await head(file);
+    const meta = await head(file);
     const match = known ?? (await Cwd.of(cwd));
     if (!meta?.payload || !(await match.matches(meta.payload.cwd))) return null;
     const id = meta.payload.session_id ?? meta.payload.id;
     if (!id) return null;
+    const preview = await latestTurn(file);
     return {
       tool: 'codex',
       sessionId: id,
@@ -296,34 +306,43 @@ function marked(doc: string): string {
   return isCarried(doc) ? doc : `${MARK}\n${doc}`;
 }
 
-/**
- * The session_meta record, which carries the working directory, and the first thing you
- * typed. One bounded pass for both.
- *
- * The bound has to clear Codex's own preamble: the four `developer` records at the start
- * of a real session are 17 KB, 10 KB, 2.4 KB and 271 bytes, and your first turn comes
- * after them.
- */
-async function head(file: string): Promise<{ meta: Line | null; preview?: string }> {
-  let meta: Line | null = null;
-  let preview: string | undefined;
+/** The session_meta record, which is where Codex records the working directory. */
+async function head(file: string): Promise<Line | null> {
+  let found: Line | null = null;
   let seen = 0;
   await eachLine(file, 0, (line) => {
-    if ((meta && preview) || seen++ > 80) return;
-    let l: Line;
+    if (found || seen++ > 20) return;
     try {
-      l = JSON.parse(line) as Line;
+      const l = JSON.parse(line) as Line;
+      if (l.type === META && l.payload?.cwd) found = l;
     } catch {
-      return;
+      /* keep looking */
     }
-    if (!meta && l.type === META && l.payload?.cwd) meta = l;
-    if (preview || l.type !== 'response_item') return;
-    const p = l.payload;
-    if (p?.type !== 'message' || p.role !== 'user') return;
-    const text = stripInjected(textOf(p.content));
-    if (text && !isCarried(text)) preview = summarise(text);
   }).catch(() => 0);
-  return { meta, ...(preview === undefined ? {} : { preview }) };
+  return found;
+}
+
+/** The last thing you typed, walked back from the end of the rollout. */
+async function latestTurn(file: string): Promise<string | undefined> {
+  for (const budget of [64 << 10, 1 << 20, 16 << 20]) {
+    for (const line of [...(await tailLines(file, 4000, budget))].reverse()) {
+      let l: Line;
+      try {
+        l = JSON.parse(line) as Line;
+      } catch {
+        continue;
+      }
+      // response_item only: the event_msg copy of the same message would do as well and
+      // reading both is how every turn ends up counted twice elsewhere.
+      if (l.type !== 'response_item') continue;
+      const p = l.payload;
+      if (p?.type !== 'message' || p.role !== 'user') continue;
+      const text = stripInjected(textOf(p.content));
+      if (text && !isCarried(text)) return summarise(text);
+    }
+    if ((await sizeOf(file)) <= budget) break;
+  }
+  return undefined;
 }
 
 /**

@@ -10,14 +10,18 @@ export interface Session {
   updatedAt: string;
   size: number;
   /**
-   * The first thing you typed in this session, for recognising it.
+   * The *most recent* thing you typed in this session, for recognising it.
    *
-   * A listing that offers only `claude 3b651fb6  50.2M  7s ago` has told you nothing you
-   * came to find out. The id is what the tool's own --resume takes, so it has to be
-   * there; on its own it is four bytes of hex standing in for a conversation.
+   * A listing that offers only `claude 3b651fb6  50.2M  7s ago` names a conversation
+   * with four bytes of hex. The id has to be there — it is what the tool's own --resume
+   * takes — but it answers none of the questions you opened the listing to ask.
    *
-   * Filled by the same bounded head scan that verifies the working directory, so it
-   * costs no extra pass over a 150 MB file.
+   * The latest turn rather than the first, because on a long session the first is
+   * actively misleading. Measured on the session this was written in: 154 MB, and its
+   * opening turn was about generating work logs from GitHub commits, weeks before any
+   * of this existed. What a session is *about* is where it is now.
+   *
+   * Read from the end of the file, so the cost does not grow with the session.
    */
   preview?: string;
 }

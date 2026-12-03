@@ -187,14 +187,35 @@ describe('reading a Claude session', () => {
 });
 
 describe('the one-line preview', () => {
-  it('is the first thing you typed, so an id is not all you get', async () => {
-    // `claude 3b651fb6  50.2M  7s ago` names a conversation with four bytes of hex.
+  it('is the most recent thing you typed, not the first', async () => {
+    // The first turn is actively misleading on a long session. Measured on the 154 MB
+    // session this was written in: its opening turn was about generating work logs from
+    // GitHub commits, weeks before any of this existed. What a session is about is
+    // where it is now.
     await putClaude('s1', [
-      cUser('fix the lock so two processes cannot hold it', { uuid: 'u1' }),
-      cUser('and then the README', { uuid: 'u2', parentUuid: 'u1' }),
+      cUser('originally: generate the July work logs', { uuid: 'u1' }),
+      cAssistant('done', { uuid: 'u2', parentUuid: 'u1' }),
+      cUser('now: fix the lock so two processes cannot hold it', { uuid: 'u3', parentUuid: 'u2' }),
     ]);
-    const [session] = await claude.list(CWD);
-    expect(session!.preview).toBe('fix the lock so two processes cannot hold it');
+    expect((await claude.list(CWD))[0]!.preview).toBe('now: fix the lock so two processes cannot hold it');
+
+    await putCodex('x1', [xMeta('x1'), xMessage('user', 'first thing', 1), xMessage('user', 'latest thing', 2)]);
+    expect((await codex.list(CWD))[0]!.preview).toBe('latest thing');
+  });
+
+  it('finds your turn even when the end of the file is one enormous tool result', async () => {
+    // The window grows rather than starting large: the common case is a turn within a
+    // few kilobytes of the end, and that case should not pay for the uncommon one.
+    await putClaude('s1', [
+      cUser('the question', { uuid: 'u1' }),
+      cResult('c1', 'x'.repeat(400_000), { uuid: 'u2', parentUuid: 'u1' }),
+    ]);
+    expect((await claude.list(CWD))[0]!.preview).toBe('the question');
+  });
+
+  it('does not read its own carried document back as your turn', async () => {
+    const s0 = await claude.create('## Carried over\nthe goal', [], { cwd: CWD });
+    expect((await claude.find(CWD, s0.sessionId))!.preview).toBeUndefined();
   });
 
   it('skips what the tool injected and finds the turn underneath', async () => {
