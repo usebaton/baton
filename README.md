@@ -4,10 +4,9 @@
 
 **Move a coding task between Claude Code and Codex without losing the thread.**
 
-[![npm](https://img.shields.io/npm/v/@usebaton/baton?color=black)](https://www.npmjs.com/package/@usebaton/baton)
-[![ci](https://img.shields.io/github/actions/workflow/status/usebaton/baton/ci.yml?branch=main&label=ci)](https://github.com/usebaton/baton/actions)
 [![license](https://img.shields.io/badge/license-MIT-black)](LICENSE)
-[![node](https://img.shields.io/node/v/@usebaton/baton?color=black)](package.json)
+[![node](https://img.shields.io/badge/node-%E2%89%A520.11-black)](package.json)
+[![tests](https://img.shields.io/badge/tests-272%20passing-black)](test)
 
 </div>
 
@@ -24,6 +23,23 @@ Carried claude a1ddb644 into codex 01a216d2 — the session codex already had.
 ```
 
 Local only. No server, no daemon, no account, no network.
+
+<details>
+<summary><b>Is this what you were looking for?</b></summary>
+
+- You ran out of Claude Code usage and want to carry on in Codex — or the reverse.
+- You want to **switch between Claude Code and Codex mid-task** without re-explaining it.
+- You want to **resume a Claude Code session from another coding agent**.
+- Your task outlived its context window and the tool compacted away the part you needed.
+- You want the **dead ends** carried over, not just the code — so the next agent doesn't
+  re-walk them.
+- You want all of it to stay **on your machine**, with credentials stripped on the way.
+
+If you were looking for a *shared memory server* for agents, or a prompt/context manager,
+this isn't that. baton moves one task between two specific CLIs by writing their own
+session formats.
+
+</details>
 
 ## Install
 
