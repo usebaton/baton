@@ -14,6 +14,7 @@ import {
   liveSession,
   outgoing,
   recent,
+  runNamed,
   skipPast,
   survey,
   sync,
@@ -22,7 +23,7 @@ import {
 import { interrogate } from './handoff/interrogate.js';
 import { toEntries } from './ledger/ask.js';
 import type { Event, Tool } from './model/event.js';
-import { type LedgerEntry, byKind, live, newEntryId } from './model/ledger.js';
+import { type LedgerEntry, LedgerKind, byKind, live, newEntryId } from './model/ledger.js';
 import { shortId } from './model/run.js';
 import { read as readReceipt } from './redact/receipt.js';
 
@@ -304,11 +305,20 @@ function contextFrom(g: Globals): Context {
   return defaultContext(g.cwd ?? process.cwd());
 }
 
-async function resolveRun(ctx: Context, g: Globals) {
-  if (g.run) {
-    const run = await ctx.store.resolve(g.run);
-    if (!run) throw new Error(`no run matching ${g.run}`);
-    return run;
+async function resolveRun(ctx: Context, g: Globals, named?: string) {
+  // A positional id, when given, is the whole point of the command. Ignoring one that
+  // matches nothing and quietly showing the latest instead is how `baton show deadbeef`
+  // printed a different task without saying so.
+  const want = named ?? g.run;
+  if (want) {
+    const run = await runNamed(ctx, want);
+    if (run) return run;
+    const here = (await ctx.store.forCwd(ctx.cwd)).map((r) => shortId(r.id));
+    throw new Error(
+      here.length === 0
+        ? `nothing matches ${want} — baton is not tracking anything in ${ctx.cwd} yet`
+        : `nothing matches ${want}. Runs here: ${here.join(', ')} (or name a session id)`,
+    );
   }
   const result = await sync(ctx, g.session ? { session: g.session } : undefined);
   if (!result) throw new Error(`no Claude Code or Codex session for ${ctx.cwd}`);
@@ -445,14 +455,23 @@ export async function main(argv: readonly string[]): Promise<void> {
     .description('add something to the run’s ledger by hand')
     .option(
       '-k, --kind <kind>',
-      'goal, acceptance, constraint, decision, deadend, trap, assumption or state',
+      // Generated from the enum the value is validated against, so the help cannot drift
+      // from what is accepted — which it already had: `file` and `test` were missing.
+      `one of: ${LedgerKind.options.join(', ')}`,
       'constraint',
     )
     .option('-w, --why <why>', 'the reason, which for a decision or a dead end is the whole value')
     .action(async (text: string, opts: { kind: string; why?: string }) => {
       const ctx = contextFrom(program.opts());
+      // Validated before anything is written. An unrecognised kind used to go into the
+      // ledger as itself, so `-k deadnd` recorded a dead end under a name nothing groups,
+      // renders or supersedes — and said "Noted" either way.
+      const parsed = LedgerKind.safeParse(opts.kind);
+      if (!parsed.success) {
+        throw new Error(`${opts.kind} is not a kind. Use one of: ${LedgerKind.options.join(', ')}`);
+      }
+      const kind = parsed.data;
       const run = await resolveRun(ctx, program.opts());
-      const kind = opts.kind as LedgerEntry['kind'];
       await ctx.store.withRun(run.id, async (r) => {
         await ctx.store.appendLedger(r, [
           {
@@ -471,10 +490,11 @@ export async function main(argv: readonly string[]): Promise<void> {
 
   program
     .command('show')
-    .description('print the run’s ledger: what it is, what was decided, what did not work')
-    .action(async () => {
+    .description('print a task: its session chain, what it is, what was decided, what did not work')
+    .argument('[id]', 'a run id or a session id, in full or any unambiguous prefix')
+    .action(async (id: string | undefined) => {
       const ctx = contextFrom(program.opts());
-      const run = await resolveRun(ctx, program.opts());
+      const run = await resolveRun(ctx, program.opts(), id);
       out(bold(titleOf(run, await ctx.store.readLedger(run))));
       out(
         dim(
@@ -514,11 +534,12 @@ export async function main(argv: readonly string[]): Promise<void> {
 
   program
     .command('log')
-    .description('print the end of the run’s conversation')
+    .description('print the end of a task’s conversation')
+    .argument('[id]', 'a run id or a session id, in full or any unambiguous prefix')
     .option('-n, --count <n>', 'how many events', '40')
-    .action(async (opts: { count: string }) => {
+    .action(async (id: string | undefined, opts: { count: string }) => {
       const ctx = contextFrom(program.opts());
-      const run = await resolveRun(ctx, program.opts());
+      const run = await resolveRun(ctx, program.opts(), id);
       printEvents(await recent(ctx, run, Math.max(1, Number(opts.count) || 40)));
     });
 
@@ -544,10 +565,11 @@ export async function main(argv: readonly string[]): Promise<void> {
 
   program
     .command('redactions')
-    .description('what baton removed from this run before handing it over')
-    .action(async () => {
+    .description('what baton removed from a task before handing it over')
+    .argument('[id]', 'a run id or a session id, in full or any unambiguous prefix')
+    .action(async (id: string | undefined) => {
       const ctx = contextFrom(program.opts());
-      const run = await resolveRun(ctx, program.opts());
+      const run = await resolveRun(ctx, program.opts(), id);
       const rows = await readReceipt(ctx.store.dir(run.id));
       if (rows.length === 0) {
         out('Nothing was removed from this run.');
@@ -564,12 +586,13 @@ export async function main(argv: readonly string[]): Promise<void> {
 
   program
     .command('forget')
-    .description('delete a run: its conversation, its ledger and its redaction key')
+    .description('delete a task’s record: its conversation, its ledger and its redaction key')
+    .argument('[id]', 'a run id or a session id, in full or any unambiguous prefix')
     .option('--sessions', 'also delete the native session files baton itself wrote')
     .option('-y, --yes', 'do it')
-    .action(async (opts: { sessions?: boolean; yes?: boolean }) => {
+    .action(async (id: string | undefined, opts: { sessions?: boolean; yes?: boolean }) => {
       const ctx = contextFrom(program.opts());
-      const run = await resolveRun(ctx, program.opts());
+      const run = await resolveRun(ctx, program.opts(), id);
       const mine = run.legs.filter((l) => l.seededFrom);
       const yours = run.legs.filter((l) => !l.seededFrom);
 

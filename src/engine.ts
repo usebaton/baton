@@ -280,6 +280,23 @@ export async function skipPast(ctx: Context, runId: string, session: Session): P
   });
 }
 
+/**
+ * A run named by whatever the listing printed: a run id, or a session id, either in full
+ * or as any prefix that is unambiguous.
+ *
+ * Both appear on screen — `run 3b5bf8d` as a heading and `claude 48d4c820` under it — so
+ * both have to work. Requiring the user to know which kind of id they are holding is
+ * asking them to understand baton's data model to read their own output.
+ */
+export async function runNamed(ctx: Context, id: string): Promise<Run | null> {
+  const byRun = await ctx.store.resolve(id);
+  if (byRun && byRun.cwd === ctx.cwd) return byRun;
+  for (const run of await ctx.store.forCwd(ctx.cwd)) {
+    if (run.legs.some((l) => l.sessionId.startsWith(id))) return run;
+  }
+  return byRun;
+}
+
 // ------------------------------------------------------------------ handoff
 
 export interface Handoff {

@@ -345,9 +345,9 @@ describe('the commands, run for real', () => {
     expect(await run('prune')).toContain('Removed 1 unreadable run');
   });
 
-  it('refuses a run id that matches nothing', async () => {
+  it('refuses a run id that matches nothing, and names what is here', async () => {
     await seed();
-    await expect(run('-r', 'deadbeef', 'show')).rejects.toThrow(/no run matching/);
+    await expect(run('-r', 'deadbeef', 'show')).rejects.toThrow(/nothing matches deadbeef/);
   });
 
   it('acts on the session named with -s rather than the newest', async () => {
