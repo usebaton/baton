@@ -12,10 +12,12 @@ import {
   handTo,
   isLive,
   liveSession,
+  outgoing,
   recent,
   skipPast,
   survey,
   sync,
+  titleOf,
 } from './engine.js';
 import { interrogate } from './handoff/interrogate.js';
 import { toEntries } from './ledger/ask.js';
@@ -110,7 +112,7 @@ function size(bytes: number): string {
  * session is carrying the same task as which Claude session — is the thing you have to
  * work out yourself.
  */
-function printSurvey(rows: readonly Row[], cwd: string): void {
+function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, string> = new Map()): void {
   if (rows.length === 0) {
     out(`No Claude Code or Codex sessions for ${cwd}.`);
     out('');
@@ -144,7 +146,7 @@ function printSurvey(rows: readonly Row[], cwd: string): void {
   for (const group of groups) {
     const run = group[0]!.run!;
     out('');
-    out(`${bold(`run ${shortId(run.id)}`)}  ${run.title}`);
+    out(`${bold(`run ${shortId(run.id)}`)}  ${titles.get(run.id) ?? run.title}`);
     // Leg order, not file order: the chain reads top to bottom as it happened.
     const ordered = run.legs
       .map((leg) => group.find((r) => r.session.tool === leg.tool && r.session.sessionId === leg.sessionId))
@@ -161,19 +163,44 @@ function printSurvey(rows: readonly Row[], cwd: string): void {
     // The opening turn, not a label. These rows have no run title above them, so
     // without it the line is a tool name and eight characters of hex — which is the id
     // the tool's own --resume takes, and tells you nothing about which conversation it is.
-    for (const row of loose) out(line(row, row.session.preview ? dim(`“${row.session.preview}”`) : ''));
+    for (const row of loose) {
+      // Blank would read as a failure. A session with nothing typed in it is either
+      // brand new or one baton wrote and nobody has continued yet.
+      out(line(row, dim(row.session.preview ? `“${row.session.preview}”` : '(nothing typed in it yet)')));
+    }
   }
 
   out('');
   const active = rows.find((r) => r.active)!;
   const other = TOOLS.find((t) => t !== active.session.tool)!;
-  out(`${dim('*')} is where a bare command acts. Hand that task over with ${bold(`baton ${other}`)},`);
-  out(`or pick another with ${bold(`baton -s <session> ${other}`)}.`);
+  out(`${dim('*')} is the session a bare command acts on.`);
   if (groups.some((g) => g.length > 1)) {
-    // The reassurance worth printing: handing back and forth does not keep adding
-    // sessions. Each tool gets one per run, and after that it is appended to.
-    out(dim('Sessions under one run are one task. Handing over moves between them; a third is never started.'));
+    // The reassurance worth printing, because the grouping prompts the question:
+    // no, handing back and forth does not keep adding sessions.
+    out(dim('Sessions under one run are one task — handing over moves between them, never starting a third.'));
   }
+
+  /**
+   * Commands, not prose.
+   *
+   * What this block replaced was two lines of explanation with the commands embedded in
+   * sentences, which meant reading them to find the thing to type. A column of
+   * ready-to-paste commands with one clause each is read in a glance and needs no
+   * assembly. The `--fresh` is only shown when it is actually needed — when the target
+   * tool's session in this run is the one you are sitting in, so a plain handoff would
+   * be refused — because a flag shown unconditionally gets typed unconditionally.
+   */
+  const target = active.run?.legs.findLast((l) => l.tool === other);
+  const wouldRefuse = target !== undefined && isLive({ tool: other, sessionId: target.sessionId }, here);
+  out('');
+  out('Next:');
+  const rows_: [string, string][] = [
+    [`baton ${other}${wouldRefuse ? ' --fresh' : ''}`, `carry the ${bold('*')} task into ${other} and open it there`],
+    [`baton -s <id> ${other}`, 'carry one of the other sessions instead'],
+    ['baton show', `what baton knows about the ${bold('*')} task`],
+  ];
+  const width = Math.max(...rows_.map(([cmd]) => cmd.length));
+  for (const [cmd, why] of rows_) out(`  ${bold(cmd.padEnd(width))}   ${dim(why)}`);
 }
 
 function newest(group: readonly Row[]): string {
@@ -181,14 +208,21 @@ function newest(group: readonly Row[]): string {
 }
 
 function printHandoff(h: Handoff, launched: boolean): void {
-  const where = h.mode === 'continue' ? 'continuing' : 'a new';
+  // One sentence that says what happened, in the order it happened: where it came from,
+  // where it went, and whether that is a session you already had.
+  const from = h.from ? `${h.from.tool} ${h.from.sessionId.slice(0, 8)}` : 'this run';
+  const to = `${bold(h.to.tool)} ${h.to.sessionId.slice(0, 8)}`;
   out(
-    `Handed run ${shortId(h.run.id)} to ${bold(h.to.tool)} — ${where} session ${h.to.sessionId.slice(0, 8)}${
-      h.from ? dim(` (from ${h.from.tool} ${h.from.sessionId.slice(0, 8)})`) : ''
-    }`,
+    h.mode === 'continue'
+      ? `Carried ${from} into ${to} — the session ${h.to.tool} already had.`
+      : `Carried ${from} into ${to} — a new ${h.to.tool} session.`,
   );
   if (h.mode === 'continue') {
-    out(dim('  Its own history is intact; only what happened elsewhere was appended.'));
+    out(dim('  Everything that was already in it is untouched; only the new turns were appended.'));
+  } else if (h.run.legs.filter((l) => l.tool === h.to.tool).length > 1) {
+    // Explaining the extra row that is about to appear in `baton status`, before it
+    // appears and prompts the question.
+    out(dim(`  --fresh was used, so this run now has more than one ${h.to.tool} session.`));
   }
   if (h.redacted.length > 0) {
     const kinds = new Map<string, number>();
@@ -299,8 +333,8 @@ export async function main(argv: readonly string[]): Promise<void> {
     .description('Pass a coding task between Claude Code and Codex without dropping the baton.')
     .version('0.0.0')
     .option('-C, --cwd <dir>', 'act on this directory instead of the current one')
-    .option('-r, --run <id>', 'a specific run, by id or any unambiguous prefix')
-    .option('-s, --session <id>', 'a specific session, instead of the one most recently touched')
+    .option('-r, --run <id>', 'a specific task (baton calls one a run), by id or any unambiguous prefix')
+    .option('-s, --session <id>', 'a specific session, instead of the most recently touched one')
     .showHelpAfterError();
 
   program
@@ -309,7 +343,15 @@ export async function main(argv: readonly string[]): Promise<void> {
     .description('show every session in this directory, grouped by the task each belongs to')
     .action(async () => {
       const ctx = contextFrom(program.opts());
-      printSurvey(await survey(ctx), ctx.cwd);
+      const rows = await survey(ctx);
+      // One small ledger read per run, so the heading can show the task rather than
+      // whatever happened to be said when baton first saw the session.
+      const titles = new Map<string, string>();
+      for (const row of rows) {
+        if (!row.run || titles.has(row.run.id)) continue;
+        titles.set(row.run.id, titleOf(row.run, await ctx.store.readLedger(row.run)));
+      }
+      printSurvey(rows, ctx.cwd, titles);
     });
 
   for (const tool of TOOLS) {
@@ -339,31 +381,36 @@ export async function main(argv: readonly string[]): Promise<void> {
         }
 
         let answers: LedgerEntry[] = [];
-        if (opts.ask && first.session.tool !== tool && isLive(first.session)) {
+        // The session to ask is the run's most recent leg that is not this tool's — not
+        // the newest session in the directory. Those differ in exactly the case that
+        // matters: a live Claude session is always the newest, because it is being
+        // appended to as you type, so handing back from Codex read as a same-tool handoff
+        // and asked nobody anything — in the one direction where Codex's answers are the
+        // only place those answers exist.
+        const away = opts.ask ? await outgoing(ctx, first.run, tool) : null;
+        if (away && isLive(away)) {
           // Asking it would spawn a second copy of the tool on the session this process
           // is running inside, and that second copy writes to the same file.
           note(
-            `baton: not asking ${first.session.tool} — that is the session you are running in. Handing over what baton already knows.`,
+            `baton: not asking ${away.tool} — that session is the one you are running in. Carrying over what baton already knows.`,
           );
-        } else if (opts.ask && first.session.tool !== tool) {
-          const adapter = ctx.adapters[first.session.tool];
+        } else if (away) {
+          const adapter = ctx.adapters[away.tool];
           if (await adapter.available()) {
-            note(dim(`baton: asking ${first.session.tool} what it knows that the code does not say…`));
-            const asked = await interrogate(adapter, first.session);
+            note(dim(`baton: asking ${away.tool} what it knows that the code does not say…`));
+            const asked = await interrogate(adapter, away);
             // Whatever happened, the tool has now recorded the question — and any
             // answer — as turns of its own conversation. Skip past them before the
             // handoff imports again, or the questionnaire becomes something you said.
-            await skipPast(ctx, first.run.id, first.session);
+            await skipPast(ctx, first.run.id, away);
             if ('answer' in asked) {
-              answers = toEntries(asked.answer, first.session.tool, `${first.session.tool}:${first.session.sessionId}`);
-              note(dim(`baton: ${answers.length} entries added to the ledger`));
+              answers = toEntries(asked.answer, away.tool, `${away.tool}:${away.sessionId}`);
+              note(dim(`baton: ${away.tool} added ${answers.length} entries to the ledger`));
             } else {
-              note(`baton: ${asked.failed}; handing over what baton already knows`);
+              note(`baton: ${asked.failed}. Carrying over what baton already knows.`);
             }
           } else {
-            note(
-              `baton: ${first.session.tool} is not on PATH, so it could not be asked; handing over what baton knows`,
-            );
+            note(`baton: ${away.tool} is not on PATH, so it could not be asked. Carrying over what baton knows.`);
           }
         }
 
@@ -428,7 +475,7 @@ export async function main(argv: readonly string[]): Promise<void> {
     .action(async () => {
       const ctx = contextFrom(program.opts());
       const run = await resolveRun(ctx, program.opts());
-      out(bold(run.title));
+      out(bold(titleOf(run, await ctx.store.readLedger(run))));
       out(
         dim(
           `run ${shortId(run.id)} · ${run.legs.length} session${run.legs.length === 1 ? '' : 's'} · ${run.committed.events} events held`,

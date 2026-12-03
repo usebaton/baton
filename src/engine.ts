@@ -7,7 +7,7 @@ import { type Git, gitInfo } from './handoff/git.js';
 import { derive, editedFiles, latestCompaction } from './ledger/derive.js';
 import { DOC_MAX, TAIL_TURNS, renderDoc, renderTranscript } from './ledger/render.js';
 import type { Event, Raw, Tool } from './model/event.js';
-import type { LedgerEntry } from './model/ledger.js';
+import { type LedgerEntry, live as liveEntries } from './model/ledger.js';
 import { type Leg, type Run, legFor, ownSessions } from './model/run.js';
 import { runKey } from './redact/key.js';
 import { type Policy, loadPolicy } from './redact/policy.js';
@@ -185,15 +185,31 @@ function legsToRead(run: Run, session: Session): { tool: Tool; leg?: Leg }[] {
   return out;
 }
 
+/**
+ * A run's title: the most recent thing you typed in the session it started from.
+ *
+ * The first turn was wrong for the same reason it was wrong as a session preview, and
+ * worse here because a title persists: a 154 MB session opened by asking for work logs
+ * from GitHub commits, and that sentence then labelled the run for the rest of its life.
+ *
+ * `session.preview` is already the latest turn, read from the end of the file, so this
+ * costs nothing. Once the outgoing tool has been asked what the task is, the `goal`
+ * ledger entry is better still and `titleOf` prefers it.
+ */
 async function titleFor(ctx: Context, session: Session): Promise<string> {
-  let title = '';
-  await ctx.adapters[session.tool]
-    .read(session, 0, (raw) => {
-      if (title || raw.kind !== 'user') return;
-      title = raw.text.replace(/\s+/g, ' ').trim().slice(0, 72);
-    })
-    .catch(() => ({ offset: 0, dropped: 0 }));
-  return title || `work in ${ctx.cwd.split('/').pop() ?? 'this directory'}`;
+  const latest = session.preview?.trim();
+  if (latest) return latest.slice(0, 96);
+  return `work in ${ctx.cwd.split('/').pop() ?? 'this directory'}`;
+}
+
+/**
+ * What to call a run on screen: its goal if an agent has stated one, else the turn it
+ * was named after. The goal is the only one of the two that is about the task rather
+ * than about whatever was being said when baton first saw the session.
+ */
+export function titleOf(run: Run, entries: readonly LedgerEntry[]): string {
+  const goal = liveEntries(entries).find((e) => e.kind === 'goal');
+  return goal ? goal.text.replace(/\s+/g, ' ').trim().slice(0, 96) : run.title;
 }
 
 /** Re-derive the facts in the ledger: git state, files in play, the last test run. */
@@ -208,6 +224,30 @@ async function refreshFacts(ctx: Context, run: Run, dropped: number): Promise<vo
     heldEvents: run.committed.events,
   };
   await ctx.store.appendLedger(run, derive(facts, editedFiles(events)));
+}
+
+/**
+ * The session being handed *away from*: the run's most recently used leg that is not the
+ * target tool's.
+ *
+ * Not "the newest session in the directory", which is what this used to be. Those differ
+ * in the one case that matters most. Handing back from Codex, the newest session in the
+ * directory is the live Claude one — it is being appended to constantly — so the outgoing
+ * tool was read as Claude, the target was Claude, and the interrogation was skipped as a
+ * same-tool handoff. The result: handing back from Codex never asked Codex anything,
+ * which is exactly the direction where its answers are the only source of them.
+ *
+ * It also decides what the document says it is carrying. With the wrong answer the
+ * heading read "What the other tool summarised" instead of naming Codex.
+ */
+export async function outgoing(ctx: Context, run: Run, to: Tool): Promise<Session | null> {
+  const found: Session[] = [];
+  for (const leg of run.legs) {
+    if (leg.tool === to) continue;
+    const s = await ctx.adapters[leg.tool].find(ctx.cwd, leg.sessionId);
+    if (s) found.push(s);
+  }
+  return found.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0] ?? null;
 }
 
 /**
@@ -310,10 +350,11 @@ export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}):
     // The one session baton must not write to is the one it is running inside.
     if (target && isLive(target)) throw new SessionLive(target);
 
+    const away = await outgoing(ctx, run, to);
     const doc = renderDoc({
       run,
       to,
-      from: synced.session.tool === to ? null : synced.session.tool,
+      from: away?.tool ?? null,
       entries,
       tail: tail.slice(-TAIL_TURNS * 2),
       checks,
@@ -349,7 +390,7 @@ export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}):
     await appendReceipt(ctx.store.dir(run.id), redactor.hits());
     return {
       run,
-      from: synced.session.tool === to ? null : synced.session,
+      from: away,
       to: session,
       mode,
       resume: ctx.adapters[to].resumeCommand(session),

@@ -162,7 +162,10 @@ describe('the commands, run for real', () => {
     expect(text).toContain('claude');
     expect(text).toContain('c1');
     expect(text).toContain('not part of any run yet');
-    expect(text).toContain('baton codex');
+    // Commands as a column, ready to paste, one clause of why each.
+    expect(text).toContain('Next:');
+    expect(text).toMatch(/baton codex\s+carry the \* task into codex and open it there/);
+    expect(text).toMatch(/baton -s <id> codex\s+carry one of the other sessions instead/);
   });
 
   it('answers to status and st, which is what people type', async () => {
@@ -195,7 +198,7 @@ describe('the commands, run for real', () => {
       expect(block).toContain('written by baton from claude');
     }
     // And the reassurance that answers "does this keep adding sessions".
-    expect(text).toContain('a third is never started');
+    expect(text).toContain('never starting a third');
   });
 
   it('puts a session baton has never seen under its own heading', async () => {
@@ -265,8 +268,8 @@ describe('the commands, run for real', () => {
   it('hands over without launching, and says how to pick it up', async () => {
     await seed();
     const text = await run('codex', '--no-ask', '--no-launch');
-    expect(text).toContain('Handed run');
-    expect(text).toContain('codex');
+    // What happened, in the order it happened, then the one command to type.
+    expect(text).toMatch(/Carried claude c1 into codex [0-9a-f]{8} — a new codex session\./);
     expect(text).toContain('Pick it up with: codex resume');
   });
 

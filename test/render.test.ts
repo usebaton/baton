@@ -359,7 +359,7 @@ describe('reading facts out of the conversation', () => {
     // starts with a runner's name; a real handoff recorded "`vitest\\b` — passed".
     expect(testCommand(JSON.stringify({ command: 'const TEST = /vitest\\b|jest\\b|pytest\\b/;' }))).toBeUndefined();
     // And with no backslash left in it, which is how the second attempt still failed.
-    expect(testCommand(JSON.stringify({ command: "const T = /npm test|vitest|jest/;" }))).toBeUndefined();
+    expect(testCommand(JSON.stringify({ command: 'const T = /npm test|vitest|jest/;' }))).toBeUndefined();
     // Codex writes the command itself rather than JSON.
     expect(testCommand('cd app && pnpm test')).toBe('pnpm test');
   });

@@ -6,7 +6,18 @@ import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
 import { isLive, liveSession } from '../src/adapters/live.js';
 import { doctor, prune } from '../src/doctor.js';
-import { AlreadyThere, type Context, SessionLive, handTo, pick, recent, skipPast, sync } from '../src/engine.js';
+import {
+  AlreadyThere,
+  type Context,
+  SessionLive,
+  handTo,
+  outgoing,
+  pick,
+  recent,
+  skipPast,
+  sync,
+  titleOf,
+} from '../src/engine.js';
 import { Policy } from '../src/redact/policy.js';
 import { Store } from '../src/store/store.js';
 import { cUser, jsonl, xMessage, xMeta } from './fixtures/native.js';
@@ -130,14 +141,54 @@ describe('handing over', () => {
     expect(again.mixed).toEqual([{ tool: 'claude', sessions: 2 }]);
   });
 
-  it('titles a run from the first thing you said, and falls back to the directory', async () => {
-    await seed('c1', 'make the lock safe against a suspended holder');
-    expect((await sync(ctx))!.run.title).toBe('make the lock safe against a suspended holder');
+  it('titles a run from the most recent thing you said, not the first', async () => {
+    // A title persists, so the first turn is worse here than as a preview: a 154 MB
+    // session opened by asking for work logs from GitHub commits, and that sentence
+    // would then label the run for the rest of its life.
+    await fs.mkdir(claudeDir(), { recursive: true });
+    await fs.writeFile(
+      path.join(claudeDir(), 'c1.jsonl'),
+      jsonl([
+        cUser('originally: generate the July work logs', { cwd, sessionId: 'c1', uuid: 'u1' }),
+        cUser('now: make the lock safe against a suspended holder', { cwd, sessionId: 'c1', uuid: 'u2' }),
+      ]),
+    );
+    const run = (await sync(ctx))!.run;
+    expect(run.title).toBe('now: make the lock safe against a suspended holder');
 
-    // A session whose only content is a tool result has nothing to take a title from.
-    await fs.writeFile(path.join(claudeDir(), 'c2.jsonl'), jsonl([cUser('', { cwd, sessionId: 'c2', uuid: 'z' })]));
-    const nameless = await ctx.store.create(cwd, 'placeholder');
-    expect(nameless.title).toBe('placeholder');
+    // Once an agent has said what the task is, that is better than either turn.
+    const entries = [
+      {
+        id: 'e1',
+        at: '2026-12-03T00:00:00Z',
+        by: 'codex' as const,
+        kind: 'goal' as const,
+        subject: 'the task',
+        text: 'make the lock safe against a suspended holder',
+      },
+    ];
+    expect(titleOf(run, entries)).toBe('make the lock safe against a suspended holder');
+    expect(titleOf(run, [])).toBe(run.title);
+  });
+
+  it('falls back to the directory when nothing was typed', async () => {
+    await fs.mkdir(claudeDir(), { recursive: true });
+    await fs.writeFile(path.join(claudeDir(), 'c1.jsonl'), jsonl([cUser('', { cwd, sessionId: 'c1', uuid: 'z' })]));
+    expect((await sync(ctx))!.run.title).toBe('work in project');
+  });
+
+  it('asks the run’s other tool, not whichever session is newest', async () => {
+    // These differ in the case that matters: a live Claude session is always the newest,
+    // so handing back from Codex looked like a same-tool handoff and asked nobody.
+    await seed('c1');
+    const handed = await handTo(ctx, 'codex');
+    const run = (await ctx.store.load(handed.run.id))!;
+
+    expect((await outgoing(ctx, run, 'claude'))?.sessionId).toBe(handed.to.sessionId);
+    expect((await outgoing(ctx, run, 'codex'))?.sessionId).toBe('c1');
+    // A run with only this tool's legs has nobody to ask.
+    const alone = (await sync(ctx))!.run;
+    expect(await outgoing(ctx, { ...alone, legs: alone.legs.filter((l) => l.tool === 'claude') }, 'claude')).toBeNull();
   });
 
   it('returns the end of the conversation for the log', async () => {
