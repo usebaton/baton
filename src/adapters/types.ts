@@ -9,6 +9,17 @@ export interface Session {
   startedAt: string;
   updatedAt: string;
   size: number;
+  /**
+   * The first thing you typed in this session, for recognising it.
+   *
+   * A listing that offers only `claude 3b651fb6  50.2M  7s ago` has told you nothing you
+   * came to find out. The id is what the tool's own --resume takes, so it has to be
+   * there; on its own it is four bytes of hex standing in for a conversation.
+   *
+   * Filled by the same bounded head scan that verifies the working directory, so it
+   * costs no extra pass over a 150 MB file.
+   */
+  preview?: string;
 }
 
 export interface WriteContext {

@@ -16,7 +16,7 @@ run 6f94c0b  make the lock safe against a suspended holder
     codex  01a216d2    154K  2d ago    written by baton from claude
 
 not part of any run yet
-    claude 3b651fb6   48.3M  4h ago
+    claude 3b651fb6   48.3M  4h ago   “add the CSV export to the reports page”
 
 * is where a bare command acts. Hand that task over with baton codex,
 or pick another with baton -s <session> codex.

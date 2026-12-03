@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { type Event, type Raw, type Tool, clip } from '../model/event.js';
 import { FILE_MODE, appendPrivate, atomicWrite, eachLine, exists, mkdirPrivate, tailLines } from '../store/paths.js';
-import { onPath } from './claude.js';
+import { onPath, summarise } from './claude.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
 import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
@@ -107,7 +107,7 @@ export class CodexAdapter implements Adapter {
   private async describe(file: string, cwd: string, known?: Cwd): Promise<Session | null> {
     const st = await fs.stat(file).catch(() => null);
     if (!st?.isFile() || st.size === 0) return null;
-    const meta = await head(file);
+    const { meta, preview } = await head(file);
     const match = known ?? (await Cwd.of(cwd));
     if (!meta?.payload || !(await match.matches(meta.payload.cwd))) return null;
     const id = meta.payload.session_id ?? meta.payload.id;
@@ -119,6 +119,7 @@ export class CodexAdapter implements Adapter {
       startedAt: meta.timestamp ?? st.birthtime.toISOString(),
       updatedAt: st.mtime.toISOString(),
       size: st.size,
+      ...(preview === undefined ? {} : { preview }),
     };
   }
 
@@ -295,19 +296,34 @@ function marked(doc: string): string {
   return isCarried(doc) ? doc : `${MARK}\n${doc}`;
 }
 
-async function head(file: string): Promise<Line | null> {
-  let found: Line | null = null;
+/**
+ * The session_meta record, which carries the working directory, and the first thing you
+ * typed. One bounded pass for both.
+ *
+ * The bound has to clear Codex's own preamble: the four `developer` records at the start
+ * of a real session are 17 KB, 10 KB, 2.4 KB and 271 bytes, and your first turn comes
+ * after them.
+ */
+async function head(file: string): Promise<{ meta: Line | null; preview?: string }> {
+  let meta: Line | null = null;
+  let preview: string | undefined;
   let seen = 0;
   await eachLine(file, 0, (line) => {
-    if (found || seen++ > 10) return;
+    if ((meta && preview) || seen++ > 80) return;
+    let l: Line;
     try {
-      const l = JSON.parse(line) as Line;
-      if (l.type === META && l.payload?.cwd) found = l;
+      l = JSON.parse(line) as Line;
     } catch {
-      /* keep looking */
+      return;
     }
+    if (!meta && l.type === META && l.payload?.cwd) meta = l;
+    if (preview || l.type !== 'response_item') return;
+    const p = l.payload;
+    if (p?.type !== 'message' || p.role !== 'user') return;
+    const text = stripInjected(textOf(p.content));
+    if (text && !isCarried(text)) preview = summarise(text);
   }).catch(() => 0);
-  return found;
+  return { meta, ...(preview === undefined ? {} : { preview }) };
 }
 
 /**

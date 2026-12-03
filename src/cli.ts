@@ -129,7 +129,7 @@ function printSurvey(rows: readonly Row[], cwd: string): void {
   const line = (row: Row, note = '') => {
     const { session: s } = row;
     const mark = row.active ? bold('*') : ' ';
-    return `  ${mark} ${s.tool.padEnd(6)} ${s.sessionId.slice(0, 8).padEnd(9)} ${size(s.size).padStart(6)}  ${ago(s.updatedAt).padEnd(9)} ${note}`;
+    return `  ${mark} ${s.tool.padEnd(6)} ${s.sessionId.slice(0, 8).padEnd(9)} ${size(s.size).padStart(6)}  ${ago(s.updatedAt).padEnd(9)} ${note}`.trimEnd();
   };
 
   // Runs in the order they were last worked on, so the one you are in is at the top.
@@ -151,7 +151,10 @@ function printSurvey(rows: readonly Row[], cwd: string): void {
   if (loose.length > 0) {
     out('');
     out(dim('not part of any run yet'));
-    for (const row of loose) out(line(row));
+    // The opening turn, not a label. These rows have no run title above them, so
+    // without it the line is a tool name and eight characters of hex — which is the id
+    // the tool's own --resume takes, and tells you nothing about which conversation it is.
+    for (const row of loose) out(line(row, row.session.preview ? dim(`“${row.session.preview}”`) : ''));
   }
 
   out('');

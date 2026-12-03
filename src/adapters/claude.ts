@@ -120,16 +120,17 @@ export class ClaudeAdapter implements Adapter {
     const out: Session[] = [];
     for (const { name, full, st } of live) {
       if (out.length >= limit) break;
-      const head = await firstConversationRecord(full);
+      const { record, preview } = await readHead(full);
       // The directory name is ambiguous by construction; the record is not.
-      if (!head || !(await match.matches(head.cwd))) continue;
+      if (!record || !(await match.matches(record.cwd))) continue;
       out.push({
         tool: 'claude',
         sessionId: name.slice(0, -'.jsonl'.length),
         path: full,
-        startedAt: head.timestamp ?? st.birthtime.toISOString(),
+        startedAt: record.timestamp ?? st.birthtime.toISOString(),
         updatedAt: st.mtime.toISOString(),
         size: st.size,
+        ...(preview === undefined ? {} : { preview }),
       });
     }
     return out;
@@ -141,15 +142,16 @@ export class ClaudeAdapter implements Adapter {
       const full = path.join(dir, `${sessionId}.jsonl`);
       const st = await fs.stat(full).catch(() => null);
       if (!st?.isFile()) continue;
-      const head = await firstConversationRecord(full);
-      if (!head || !(await match.matches(head.cwd))) continue;
+      const { record, preview } = await readHead(full);
+      if (!record || !(await match.matches(record.cwd))) continue;
       return {
         tool: 'claude',
         sessionId,
         path: full,
-        startedAt: head?.timestamp ?? st.birthtime.toISOString(),
+        startedAt: record.timestamp ?? st.birthtime.toISOString(),
         updatedAt: st.mtime.toISOString(),
         size: st.size,
+        ...(preview === undefined ? {} : { preview }),
       };
     }
     return null;
@@ -345,22 +347,68 @@ function assistantRecord(text: string, sessionId: string, ctx: WriteContext, par
   };
 }
 
-/** The first record that carries a `cwd`, which is how a candidate file is verified. */
-async function firstConversationRecord(file: string): Promise<Record_ | null> {
-  let found: Record_ | null = null;
+/**
+ * The head of a session: the first record carrying a `cwd`, which is how a candidate file
+ * is verified, and the first thing you actually typed, which is how you recognise it.
+ *
+ * One bounded pass for both. The alternative — a second read to find the opening turn —
+ * would be a second walk into a file that can be 150 MB.
+ */
+async function readHead(file: string): Promise<{ record: Record_ | null; preview?: string }> {
+  let record: Record_ | null = null;
+  let preview: string | undefined;
   let seen = 0;
-  // Bounded: the cwd appears on the first conversation record, and a file whose first
-  // sixty records have none is not one baton can place.
   await eachLine(file, 0, (line) => {
-    if (found || seen++ > 60) return;
+    if ((record && preview) || seen++ > 300) return;
+    let r: Record_;
     try {
-      const r = JSON.parse(line) as Record_;
-      if (r.cwd) found = r;
+      r = JSON.parse(line) as Record_;
     } catch {
-      /* keep looking */
+      return;
     }
+    if (!record && r.cwd) record = r;
+    if (preview || r.type !== 'user' || r.isSidechain || r.isMeta || r.isCompactSummary) return;
+    const content = r.message?.content;
+    // A tool result also arrives as a user record; it is not something you said.
+    if (Array.isArray(content) && content.some((b) => (b as Block)?.type === 'tool_result')) return;
+    const text = stripInjected(textOf(content));
+    if (text && !isCarried(text)) preview = summarise(text);
   }).catch(() => 0);
-  return found;
+  return { record, ...(preview === undefined ? {} : { preview }) };
+}
+
+/**
+ * One line of it, cut to a column budget rather than a character count.
+ *
+ * A CJK character occupies two terminal columns, so 64 characters of Chinese render as
+ * 128 and the listing wraps — which undoes the alignment the columns exist for.
+ */
+export function summarise(text: string, columns = 56): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  let used = 0;
+  let out = '';
+  for (const ch of t) {
+    const w = wide(ch) ? 2 : 1;
+    if (used + w > columns - 1) return `${out}…`;
+    used += w;
+    out += ch;
+  }
+  return out;
+}
+
+/** Whether a character takes two columns: CJK, kana, hangul, and fullwidth forms. */
+function wide(ch: string): boolean {
+  const c = ch.codePointAt(0) ?? 0;
+  return (
+    (c >= 0x1100 && c <= 0x115f) ||
+    (c >= 0x2e80 && c <= 0xa4cf) ||
+    (c >= 0xac00 && c <= 0xd7a3) ||
+    (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xfe30 && c <= 0xfe6f) ||
+    (c >= 0xff00 && c <= 0xff60) ||
+    (c >= 0xffe0 && c <= 0xffe6) ||
+    (c >= 0x1f300 && c <= 0x1f64f)
+  );
 }
 
 async function lastRecord(file: string): Promise<Record_ | null> {

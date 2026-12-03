@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ClaudeAdapter, encodeCwd } from '../src/adapters/claude.js';
+import { ClaudeAdapter, encodeCwd, summarise } from '../src/adapters/claude.js';
 import { CodexAdapter } from '../src/adapters/codex.js';
 import { isWhollyInjected, stripInjected } from '../src/adapters/injected.js';
 import type { Raw } from '../src/model/event.js';
@@ -186,6 +186,54 @@ describe('reading a Claude session', () => {
   });
 });
 
+describe('the one-line preview', () => {
+  it('is the first thing you typed, so an id is not all you get', async () => {
+    // `claude 3b651fb6  50.2M  7s ago` names a conversation with four bytes of hex.
+    await putClaude('s1', [
+      cUser('fix the lock so two processes cannot hold it', { uuid: 'u1' }),
+      cUser('and then the README', { uuid: 'u2', parentUuid: 'u1' }),
+    ]);
+    const [session] = await claude.list(CWD);
+    expect(session!.preview).toBe('fix the lock so two processes cannot hold it');
+  });
+
+  it('skips what the tool injected and finds the turn underneath', async () => {
+    // Measured in a real workspace: Codex's first user-role message was the whole of
+    // AGENTS.md, so the preview read "# AGENTS.md instructions for /Users/me/project".
+    await putCodex('x1', [
+      xMeta('x1'),
+      xMessage('developer', 'You are Codex…', 1),
+      xMessage('user', '# AGENTS.md instructions for /proj/app\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>', 2),
+      xMessage('user', 'what I actually asked for', 3),
+    ]);
+    const [session] = await codex.list(CWD);
+    expect(session!.preview).toBe('what I actually asked for');
+  });
+
+  it('skips a tool result, which is not something you said', async () => {
+    await putClaude('s1', [cResult('c1', 'exit 0', { uuid: 'u1' }), cUser('the real question', { uuid: 'u2' })]);
+    expect((await claude.list(CWD))[0]!.preview).toBe('the real question');
+  });
+
+  it('is absent rather than wrong when there is no turn of yours', async () => {
+    await putClaude('s1', [cAssistant('I spoke first, somehow', { uuid: 'u1' })]);
+    expect((await claude.list(CWD))[0]).toMatchObject({ sessionId: 's1' });
+    expect((await claude.list(CWD))[0]!.preview).toBeUndefined();
+  });
+
+  it('cuts to a column budget, because a CJK character takes two of them', () => {
+    // 64 characters of Chinese render as 128 columns and wrap, which undoes the
+    // alignment the columns are there for.
+    expect(summarise('short enough', 56)).toBe('short enough');
+    const cjk = summarise('现在帮我做一件事情，我可以提供账号信息，你帮我拉取七月和八月的所有提交', 20);
+    expect([...cjk].length).toBeLessThan(12);
+    expect(cjk.endsWith('…')).toBe(true);
+    const ascii = summarise('a'.repeat(100), 20);
+    expect(ascii).toHaveLength(20);
+    expect(ascii.endsWith('…')).toBe(true);
+  });
+});
+
 describe('injected envelopes', () => {
   it('strips every envelope a tool puts inside a turn of yours', () => {
     for (const envelope of [
@@ -197,6 +245,8 @@ describe('injected envelopes', () => {
       '<local-command-stdout>output</local-command-stdout>',
       '# AGENTS.md instructions',
       '## CLAUDE.md instructions',
+      // Codex writes both forms; a pattern anchored at `instructions` misses the second.
+      '# AGENTS.md instructions for /Users/me/project',
     ]) {
       expect(stripInjected(envelope), envelope).toBe('');
       expect(isWhollyInjected(envelope), envelope).toBe(true);

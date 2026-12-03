@@ -26,8 +26,16 @@ const ENVELOPES: readonly RegExp[] = [
   /<local-command-stdout>[\s\S]*?<\/local-command-stdout>/gi,
 ];
 
-/** The heading a tool puts above an injected instructions file. */
-const HEADINGS = /^#{1,3}\s*(?:AGENTS|CLAUDE|GEMINI)\.md instructions\s*$/gim;
+/**
+ * The heading a tool puts above an injected instructions file.
+ *
+ * The trailing clause is not optional decoration. Codex writes bare
+ * `# AGENTS.md instructions` in one directory and
+ * `# AGENTS.md instructions for /Users/me/project` in another, and a pattern anchored
+ * at `instructions` matches the first and leaves the second standing — so the whole
+ * block survives stripping and shows up as the session's opening line.
+ */
+const HEADINGS = /^#{1,3}\s*(?:AGENTS|CLAUDE|GEMINI)\.md instructions\b.*$/gim;
 
 /** What is left of a turn after removing everything the tool put there itself. */
 export function stripInjected(text: string): string {
