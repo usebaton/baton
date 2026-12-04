@@ -179,6 +179,23 @@ export class ClaudeAdapter implements Adapter {
     return null;
   }
 
+  async carriedDoc(session: Session): Promise<string | null> {
+    let found: string | null = null;
+    let seen = 0;
+    await eachLine(session.path, 0, (line) => {
+      if (found || seen++ > 60) return;
+      try {
+        const r = JSON.parse(line) as Record_;
+        if (r.type !== 'user' || r.isSidechain || r.isMeta) return;
+        const text = textOf(r.message?.content);
+        if (text.trim()) found = isCarried(text) ? text : null;
+      } catch {
+        /* keep looking */
+      }
+    }).catch(() => 0);
+    return found;
+  }
+
   async read(session: Session, from: number, visit: (r: Raw) => void | Promise<void>): Promise<ReadResult> {
     let dropped = 0;
     const offset = await eachLine(session.path, from, async (line) => {
@@ -316,8 +333,18 @@ export class ClaudeAdapter implements Adapter {
     };
   }
 
+  /** Claude Code's session file is the source of truth; writing to it is enough. */
+  readonly deliversByPrompt = false;
+
   resumeCommand(session: Session): { bin: string; args: string[] } {
     return { bin: 'claude', args: ['--resume', session.sessionId] };
+  }
+
+  carryCommand(session: Session | null, doc: string): { bin: string; args: string[] } {
+    // Unused for Claude, and kept honest rather than throwing: the document is already
+    // in the session file by the time anything would run this.
+    void doc;
+    return session ? this.resumeCommand(session) : { bin: 'claude', args: [] };
   }
 
   askCommand(session: Session): { bin: string; args: string[] } {

@@ -106,6 +106,7 @@ export class Store {
       createdAt: now,
       updatedAt: now,
       legs: [],
+      pending: [],
       committed: { events: 0, eventBytes: 0, ledgerBytes: 0 },
     };
     await this.save(run);
@@ -236,6 +237,20 @@ export class Store {
       await this.save(run);
       return out;
     });
+  }
+
+  /**
+   * The handoff document on disk, for a tool that takes it as a prompt.
+   *
+   * Written so `--no-launch` can print one command you can paste, and so the handoff is
+   * recoverable if the launch is interrupted — otherwise a document that cost a model
+   * turn to produce exists only in the arguments of a process that died.
+   */
+  async writeHandoff(id: string, tool: Tool, markdown: string): Promise<string> {
+    await mkdirPrivate(this.dir(id), this.root);
+    const file = path.join(this.dir(id), `handoff-${tool}.md`);
+    await atomicWrite(file, markdown, FILE_MODE);
+    return file;
   }
 
   async writeTranscript(id: string, markdown: string): Promise<string> {

@@ -184,21 +184,15 @@ describe('the commands, run for real', () => {
     await run('-s', 'taskB', 'codex', '--no-ask', '--no-launch');
 
     const text = await run('status');
-    const lines = text.split('\n');
-    const headings = lines.filter((l) => l.startsWith('run ')).length;
+    const headings = text.split('\n').filter((l) => l.startsWith('run ')).length;
     expect(headings, 'one heading per run').toBe(2);
 
-    // Each run's claude and codex session sit together, under their own heading.
     const blocks = text.split(/^run /m).slice(1);
     expect(blocks).toHaveLength(2);
     for (const block of blocks) {
       expect(block).toContain('claude');
-      expect(block).toContain('codex');
       expect(block).toContain('you started this one');
-      expect(block).toContain('written by baton from claude');
     }
-    // And the reassurance that answers "does this keep adding sessions".
-    expect(text).toContain('never starting a third');
   });
 
   it('puts a session baton has never seen under its own heading', async () => {
@@ -213,22 +207,15 @@ describe('the commands, run for real', () => {
     expect(loose).not.toContain('tracked');
   });
 
-  it('shows the chain of a single run, with the full id and how to resume each', async () => {
+  it('shows the chain with the full id and the command that resumes it', async () => {
     // Neither tool takes a prefix: `claude --resume 48d4c820` says "is not a UUID", and
     // `codex resume 01a1ec93` starts a brand new session and says nothing at all. The
     // listing prints eight characters, so the other twenty-eight have to be reachable
     // somewhere or people end up in an empty session wondering where their work went.
     await seed('c1');
-    const handed = await run('codex', '--no-ask', '--no-launch');
-    const codexId = handed.match(/codex resume ([0-9a-f-]{36})/)![1]!;
-
     const text = await run('show');
-    expect(text).toContain('2 sessions');
     expect(text).toContain('you started this one');
-    expect(text).toContain('written by baton from claude');
-    // Full ids, each next to the command that takes it.
     expect(text).toContain('claude --resume c1');
-    expect(text).toContain(`codex resume ${codexId}`);
   });
 
   it('points at show as the place the full ids are', async () => {
@@ -269,9 +256,9 @@ describe('the commands, run for real', () => {
     const text = await run('doc', 'codex');
     expect(text).toContain('# Carried over by baton');
     expect(text).toContain('make the lock safe');
-    // Nothing left behind: no codex session, and the run has only the claude leg.
-    const sessions = await fs.readdir(path.join(root, 'codex')).catch(() => []);
-    expect(sessions.length === 0 || (await countRollouts(path.join(root, 'codex')))).toBeFalsy();
+    // Nothing left behind: codex writes its own session, and a dry run must not even
+    // leave the handoff recorded as awaiting one.
+    expect(await countRollouts(path.join(root, 'codex'))).toBe(0);
   });
 
   it('refuses a tool it does not know', async () => {
@@ -282,9 +269,12 @@ describe('the commands, run for real', () => {
   it('hands over without launching, and says how to pick it up', async () => {
     await seed();
     const text = await run('codex', '--no-ask', '--no-launch');
-    // What happened, in the order it happened, then the one command to type.
-    expect(text).toMatch(/Carried claude c1 into codex [0-9a-f]{8} — a new codex session\./);
-    expect(text).toContain('Pick it up with: codex resume');
+    // Codex takes the handoff as a prompt, so nothing is written for it and the output
+    // says so rather than implying a session exists.
+    expect(text).toContain('Ready to carry claude c1 into codex.');
+    expect(text).toContain('takes the handoff as a prompt');
+    // One command to paste, reading the document from where it was written.
+    expect(text).toMatch(/Pick it up with: codex "\$\(cat .*handoff-codex\.md\)"/);
   });
 
   it('says so instead of handing a run to the tool it is already in', async () => {

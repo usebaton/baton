@@ -1,22 +1,12 @@
-import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { type Event, type Raw, type Tool, clip } from '../model/event.js';
-import {
-  FILE_MODE,
-  appendPrivate,
-  atomicWrite,
-  eachLine,
-  exists,
-  mkdirPrivate,
-  sizeOf,
-  tailLines,
-} from '../store/paths.js';
+import { type Raw, type Tool, clip } from '../model/event.js';
+import { eachLine, sizeOf, tailLines } from '../store/paths.js';
 import { Ambiguous, onPath, summarise } from './claude.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
-import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
+import { type Adapter, type ReadResult, type Session, isCarried } from './types.js';
 
 /**
  * Codex keeps one rollout per session at
@@ -144,6 +134,25 @@ export class CodexAdapter implements Adapter {
     };
   }
 
+  async carriedDoc(session: Session): Promise<string | null> {
+    let found: string | null = null;
+    let seen = 0;
+    await eachLine(session.path, 0, (line) => {
+      if (found || seen++ > 80) return;
+      try {
+        const l = JSON.parse(line) as Line;
+        if (l.type !== 'response_item') return;
+        const pl = l.payload;
+        if (pl?.type !== 'message' || pl.role !== 'user') return;
+        const text = textOf(pl.content);
+        if (text.trim()) found = isCarried(text) ? text : null;
+      } catch {
+        /* keep looking */
+      }
+    }).catch(() => 0);
+    return found;
+  }
+
   async read(session: Session, from: number, visit: (r: Raw) => void | Promise<void>): Promise<ReadResult> {
     const offset = await eachLine(session.path, from, async (line) => {
       let l: Line;
@@ -217,295 +226,52 @@ export class CodexAdapter implements Adapter {
     return { offset, dropped: 0 };
   }
 
-  async append(session: Session, doc: string, ctx: WriteContext): Promise<{ from: number; to: number }> {
-    const last = await lastOrdinal(session.path);
-    const turnContext = await this.inheritedTurnContext();
-    const line = turnRecords(
-      session.sessionId,
-      last + 1,
-      [{ text: marked(doc), role: 'user' }],
-      turnContext ? { ...turnContext, cwd: ctx.cwd } : null,
-    )
-      .map((r) => `${JSON.stringify(r)}\n`)
-      .join('');
-    const st = await fs.stat(session.path);
-    await appendPrivate(session.path, line);
-    return { from: st.size, to: st.size + Buffer.byteLength(line, 'utf8') };
-  }
+  /** Codex renders from its own storage, so the document has to arrive as a prompt. */
+  readonly deliversByPrompt = true;
 
   /**
-   * The environment half of `session_meta`, copied from the newest rollout Codex wrote
-   * itself.
+   * Codex does not take delivery by having a session written for it.
    *
-   * Inherited rather than hardcoded. A synthesized rollout that omits `model_provider`
-   * loads and then refuses on the first turn with `Model provider unavailable — this
-   * chat uses model provider "", which is no longer configured`; hardcoding `"openai"`
-   * fixes that one case and still gets the account id, the CLI version, the originator
-   * and the history mode wrong, and goes stale the next time Codex adds a field.
-   * Copying whatever the user's own Codex last wrote is right by construction.
+   * This was built twice over and neither version worked. A synthesized rollout passes
+   * every structural check available — session_meta with all sixteen fields inherited
+   * from a real session, response_item records for the model, event_msg/item_completed
+   * records for the view, task_started/task_complete boundaries so the SQLite projection
+   * builds `thread_turns` — and `codex resume` still opens an empty window. Each layer
+   * moved a measurement in that projection database and none of them fixed the window,
+   * so there is at least one more layer, and guessing at it is a bet on undocumented
+   * storage that any version bump can void.
    *
-   * Everything here is Codex's own configuration from this machine. The per-session
-   * fields — id, cwd, timestamp, workspace roots — are set fresh by the caller.
+   * `carryCommand` is the supported way in: Codex's own CLI takes the document as a
+   * prompt, and then writes the rollout, the projection, the catalog and whatever else
+   * exists, correctly by construction.
    */
-  private async inheritedMeta(): Promise<Record<string, unknown>> {
-    const CARRY = [
-      'model_provider',
-      'cli_version',
-      'originator',
-      'source',
-      'thread_source',
-      'history_mode',
-      'account_scoped',
-      'creator_account_id',
-      'creator_user_id',
-      'base_instructions',
-    ];
-    for (const file of await this.rollouts()) {
-      const meta = await head(file);
-      const p = meta?.payload as Record<string, unknown> | undefined;
-      // Skip rollouts baton wrote: inheriting from one of those propagates whatever was
-      // wrong with the first one forever.
-      if (!p || p.originator === 'baton' || typeof p.model_provider !== 'string') continue;
-      return Object.fromEntries(CARRY.filter((k) => p[k] !== undefined).map((k) => [k, p[k]]));
-    }
-    // Nothing of Codex's to copy — a machine where it has never run, or only under
-    // baton. These are the observed defaults.
-    return { model_provider: 'openai', originator: 'codex-tui', source: 'cli', thread_source: 'user' };
+  async append(): Promise<{ from: number; to: number }> {
+    throw new Error('codex takes a handoff as a prompt; use carryCommand');
   }
 
-  /**
-   * A `turn_context` from the newest rollout Codex wrote, for its configuration half.
-   *
-   * Nineteen fields of model, sandbox policy, permission profile, approval rules and
-   * collaboration settings. Synthesizing those is guesswork that goes stale; copying the
-   * last real one means a resumed session is configured the way the user's Codex is.
-   */
-  private async inheritedTurnContext(): Promise<Record<string, unknown> | null> {
-    for (const file of await this.rollouts()) {
-      let found: Record<string, unknown> | null = null;
-      await eachLine(file, 0, (line) => {
-        if (found) return;
-        try {
-          const l = JSON.parse(line) as Line;
-          if (l.type === 'turn_context' && l.payload) found = l.payload as Record<string, unknown>;
-        } catch {
-          /* keep looking */
-        }
-      }).catch(() => 0);
-      if (found) return found;
-    }
-    return null;
-  }
-
-  async create(doc: string, tail: readonly Event[], ctx: WriteContext): Promise<Session> {
-    const now = new Date();
-    const sessionId = randomUUID();
-    const dir = path.join(
-      this.home,
-      'sessions',
-      String(now.getUTCFullYear()),
-      String(now.getUTCMonth() + 1).padStart(2, '0'),
-      String(now.getUTCDate()).padStart(2, '0'),
-    );
-    await mkdirPrivate(dir, this.home);
-    const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const file = path.join(dir, `rollout-${stamp}-${sessionId}.jsonl`);
-
-    const lines: string[] = [
-      `${JSON.stringify({
-        type: META,
-        ordinal: 0,
-        timestamp: now.toISOString(),
-        payload: {
-          ...(await this.inheritedMeta()),
-          id: sessionId,
-          session_id: sessionId,
-          timestamp: now.toISOString(),
-          cwd: ctx.cwd,
-          runtime_workspace_roots: [ctx.cwd],
-        },
-      })}\n`,
-    ];
-    // One turn for the handoff, then a turn per exchange of the tail. The interface
-    // groups by turn, so this is also how it reads on screen.
-    const turnContext = await this.inheritedTurnContext();
-    const withCwd = turnContext ? { ...turnContext, cwd: ctx.cwd } : null;
-    const turns: { text: string; role: 'user' | 'assistant' }[][] = [[{ text: marked(doc), role: 'user' }]];
-    for (const e of tail) {
-      if (e.kind === 'user') turns.push([{ text: e.text, role: 'user' }]);
-      else if (e.kind === 'agent') {
-        const open = turns.at(-1);
-        if (open && !open.some((m) => m.role === 'assistant')) open.push({ text: e.text, role: 'assistant' });
-        else turns.push([{ text: e.text, role: 'assistant' }]);
-      }
-    }
-    let ordinal = 1;
-    for (const messages of turns) {
-      const recs = turnRecords(sessionId, ordinal, messages, withCwd);
-      ordinal += recs.length;
-      for (const r of recs) lines.push(`${JSON.stringify(r)}\n`);
-    }
-
-    await atomicWrite(file, lines.join(''), FILE_MODE);
-    const st = await fs.stat(file);
-    return {
-      tool: 'codex',
-      sessionId,
-      path: file,
-      startedAt: now.toISOString(),
-      updatedAt: st.mtime.toISOString(),
-      size: st.size,
-    };
+  async create(): Promise<Session> {
+    throw new Error('codex takes a handoff as a prompt; use carryCommand');
   }
 
   resumeCommand(session: Session): { bin: string; args: string[] } {
     return { bin: 'codex', args: ['resume', session.sessionId] };
   }
 
+  /**
+   * The command that carries `doc` into `session`, or a new session when null.
+   *
+   * The document goes in argv: it is capped at 24,000 characters against a megabyte of
+   * ARG_MAX, and a prompt on stdin is consumed as the whole input rather than as the
+   * first turn of an interactive session.
+   */
+  carryCommand(session: Session | null, doc: string): { bin: string; args: string[] } {
+    return session ? { bin: 'codex', args: ['resume', session.sessionId, doc] } : { bin: 'codex', args: [doc] };
+  }
+
   askCommand(session: Session): { bin: string; args: string[] } {
     // `codex exec resume` is the non-interactive form; `-` as the prompt means stdin.
     return { bin: 'codex', args: ['exec', 'resume', session.sessionId, '--skip-git-repo-check', '-'] };
   }
-}
-
-/**
- * One turn, in all the records Codex writes for one.
- *
- * The interface renders the conversation grouped by *turn*, not by message. Codex builds
- * `thread_items` and `thread_turns` in its SQLite history by projecting the rollout, and
- * a session whose items have no turn to belong to draws as an empty window — which is
- * exactly what happened. Verified in the projection: six items landed from baton's
- * rollout and `thread_turns` had zero rows.
- *
- * So a turn is `task_started`, the turn's configuration, the messages, and
- * `task_complete`. Note the units differ between them on purpose, because they do in the
- * real records: task timestamps are seconds, item timestamps are milliseconds.
- */
-function turnRecords(
-  sessionId: string,
-  startOrdinal: number,
-  messages: { text: string; role: 'user' | 'assistant' }[],
-  turnContext: Record<string, unknown> | null,
-): unknown[] {
-  const turnId = randomUUID();
-  const at = new Date();
-  const iso = at.toISOString();
-  const secs = Math.floor(at.getTime() / 1000);
-  const out: unknown[] = [];
-  let ordinal = startOrdinal;
-  const add = (r: Record<string, unknown>) => {
-    out.push({ ...r, ordinal: ordinal++ });
-  };
-
-  add({
-    type: 'event_msg',
-    timestamp: iso,
-    payload: {
-      type: 'task_started',
-      turn_attribution: { turn_id: turnId, turn_trigger: 'user' },
-      turn_id: turnId,
-      root_turn_id: turnId,
-      started_at: secs,
-      collaboration_mode_kind: 'default',
-    },
-  });
-  if (turnContext) {
-    add({ type: 'turn_context', timestamp: iso, payload: { ...turnContext, turn_id: turnId, root_turn_id: turnId } });
-  }
-  for (const m of messages) {
-    for (const r of messagePair(m.text, 0, sessionId, m.role)) add(r as Record<string, unknown>);
-  }
-  add({
-    type: 'event_msg',
-    timestamp: iso,
-    payload: {
-      type: 'task_complete',
-      turn_id: turnId,
-      root_turn_id: turnId,
-      last_agent_message: messages.findLast((m) => m.role === 'assistant')?.text ?? '',
-      started_at: secs,
-      completed_at: secs,
-      duration_ms: 0,
-    },
-  });
-  return out;
-}
-
-/**
- * The pair of records a message needs: one the model reads, one the interface draws.
- *
- * A Codex rollout carries each turn twice. `response_item` is what goes back to the API,
- * and `event_msg / item_completed` is what the TUI replays to put the conversation on
- * screen. Writing only the first produces a session where the model has the handoff and
- * you see an empty window — which is exactly what happened: `codex exec resume` answered
- * from the carried document correctly while `codex resume` showed nothing at all.
- *
- * Reading is the opposite: event_msg is skipped, because taking both would count every
- * turn twice. The asymmetry is the point — one is the content, the other is a view of it.
- */
-function messagePair(text: string, ordinal: number, sessionId: string, role: 'user' | 'assistant' = 'user') {
-  const at = new Date().toISOString();
-  const ms = Date.parse(at);
-  return [
-    messageLine(text, ordinal, role),
-    {
-      type: 'event_msg',
-      timestamp: at,
-      payload: {
-        type: 'item_completed',
-        thread_id: sessionId,
-        turn_id: randomUUID(),
-        started_at_ms: ms,
-        completed_at_ms: ms,
-        item:
-          role === 'user'
-            ? {
-                type: 'UserMessage',
-                id: randomUUID(),
-                client_id: randomUUID(),
-                content: [{ type: 'text', text, text_elements: [] }],
-              }
-            : {
-                type: 'AgentMessage',
-                id: `msg_${randomUUID().replace(/-/g, '')}`,
-                content: [{ type: 'Text', text }],
-                phase: 'final_answer',
-              },
-      },
-    },
-  ];
-}
-
-/**
- * A message record, with no `id`.
- *
- * Every message in a rollout Codex wrote itself carries one, which makes it look
- * required. It is not: those ids were issued by the API and written down afterwards.
- * Fabricating one makes Codex replay it as a user-supplied input item id, and the API
- * rejects the whole request:
- *
- *   400 unsupported_parameter — "This request does not support user-supplied input
- *   item IDs." (param: input)
- *
- * Which means the session loads, shows the right workdir and the right session id, and
- * then fails on the first turn. Found by resuming a baton-written rollout for real;
- * nothing short of that would have caught it.
- */
-function messageLine(text: string, ordinal: number, role: 'user' | 'assistant' = 'user') {
-  return {
-    type: 'response_item',
-    ordinal,
-    timestamp: new Date().toISOString(),
-    payload: {
-      type: 'message',
-      role,
-      content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
-    },
-  };
-}
-
-function marked(doc: string): string {
-  return isCarried(doc) ? doc : `${MARK}\n${doc}`;
 }
 
 /** The session_meta record, which is where Codex records the working directory. */
@@ -545,24 +311,4 @@ async function latestTurn(file: string): Promise<string | undefined> {
     if ((await sizeOf(file)) <= budget) break;
   }
   return undefined;
-}
-
-/**
- * The highest `ordinal` in the rollout, so an appended record continues the sequence.
- *
- * Restarting at 0 or omitting it leaves two records claiming the same position, and the
- * ordering of a resumed session is then whatever the reader happens to do with a tie.
- */
-async function lastOrdinal(file: string): Promise<number> {
-  if (!(await exists(file))) return 0;
-  let best = 0;
-  for (const line of await tailLines(file, 60, 1 << 20)) {
-    try {
-      const l = JSON.parse(line) as Line;
-      if (typeof l.ordinal === 'number') best = Math.max(best, l.ordinal);
-    } catch {
-      /* fragment */
-    }
-  }
-  return best;
 }

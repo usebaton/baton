@@ -110,27 +110,37 @@ describe('a full round trip', () => {
     // An uncommitted change, so the diff section has something in it.
     await fs.writeFile(path.join(cwd, 'lock.ts'), 'export const timeout = 10_000;\n');
 
-    // ---- claude -> codex. Codex has no session in this run, so one is written.
+    // ---- claude -> codex. Codex takes the document as a prompt and writes its own
+    // session; baton writes nothing for it, because a synthesized rollout opens empty.
     const toCodex = await handTo(ctx, 'codex');
-    expect(toCodex.mode).toBe('fresh');
+    expect(toCodex.mode).toBe('prompt');
+    expect(toCodex.to).toBeNull();
     expect(toCodex.from?.tool).toBe('claude');
-    expect(toCodex.doc).toContain('# Carried over by baton');
-    expect(toCodex.doc).toContain('the lock lets two processes write at once');
-    expect(toCodex.doc).toContain('lock.ts');
-    expect(toCodex.resume).toEqual({ bin: 'codex', args: ['resume', toCodex.to.sessionId] });
+    const doc = toCodex.resume.args.at(-1)!;
+    expect(doc).toContain('<!-- baton:carried -->');
+    expect(doc).toContain('# Carried over by baton');
+    expect(doc).toContain('the lock lets two processes write at once');
+    expect(doc).toContain('lock.ts');
+    expect(toCodex.resume).toEqual({ bin: 'codex', args: [doc] });
 
     // The planted credential is gone from the document and replaced by a stable tag.
-    expect(toCodex.doc).not.toContain(SECRET);
-    expect(toCodex.doc).toContain('[redacted:uri-password#');
+    expect(doc).not.toContain(SECRET);
+    expect(doc).toContain('[redacted:uri-password#');
     // …and the parts the next agent needs are still there.
-    expect(toCodex.doc).toContain('cluster0.example.mongodb.net');
+    expect(doc).toContain('cluster0.example.mongodb.net');
 
-    // ---- codex works, and says something of its own.
-    await fs.appendFile(
-      toCodex.to.path,
+    // ---- codex does the work. It records the document as the first thing said, which
+    // is what lets baton recognise this session as the one its handoff produced.
+    const dir = path.join(root, 'codex', 'sessions', '2026', '12', '04');
+    await fs.mkdir(dir, { recursive: true });
+    const codexFile = path.join(dir, 'rollout-2026-12-04T10-00-00-cx-1.jsonl');
+    await fs.writeFile(
+      codexFile,
       jsonl([
-        xMessage('assistant', 'pid liveness works; process.kill(pid, 0) with EPERM counted as alive', 9),
-        xMessage('user', 'now move the lock out of the run directory', 10),
+        xMeta('cx-1', cwd),
+        xMessage('user', doc, 1),
+        xMessage('assistant', 'pid liveness works; process.kill(pid, 0) with EPERM counted as alive', 2),
+        xMessage('user', 'now move the lock out of the run directory', 3),
       ]),
     );
 
@@ -139,8 +149,10 @@ describe('a full round trip', () => {
     const toClaude = await handTo(ctx, 'claude');
     expect(toClaude.mode).toBe('continue');
     // The same session id. This is the thing a copy-per-handoff design cannot do.
-    expect(toClaude.to.sessionId).toBe('claude-1');
-    expect(toClaude.to.path).toBe(claudeFile);
+    expect(toClaude.to!.sessionId).toBe('claude-1');
+    expect(toClaude.to!.path).toBe(claudeFile);
+    // And it knows the work came from codex, which is what the document says.
+    expect(toClaude.from?.tool).toBe('codex');
 
     const after = (await fs.readFile(claudeFile, 'utf8')).trim().split('\n');
     expect(after).toHaveLength(before + 1);
@@ -164,53 +176,57 @@ describe('a full round trip', () => {
     expect(added.message.content).toContain('pid liveness');
     expect(added.message.content).toContain('move the lock out of the run directory');
 
-    // ---- one run, two legs. A leg is a session, and continuing one does not make
-    // another: going back to claude reuses the leg it already had. A design that copied
-    // the session instead would show three legs here, and three session ids for one task.
+    // ---- one run, two legs: the session you started and the one codex wrote, adopted
+    // by the document it opens with. Two runs here would mean the first half's ledger
+    // was left behind.
     const runs = await ctx.store.forCwd(cwd);
     expect(runs).toHaveLength(1);
-    expect(runs[0]!.legs.map((l) => l.tool)).toEqual(['claude', 'codex']);
-    expect(runs[0]!.legs[0]!.sessionId).toBe('claude-1');
-    // The claude leg's import mark moved past what baton appended, so the next import
-    // starts after the handoff rather than reading it back in.
+    expect(runs[0]!.legs.map((l) => `${l.tool}:${l.sessionId}`)).toEqual(['claude:claude-1', 'codex:cx-1']);
+    expect(runs[0]!.pending).toEqual([]);
     expect(runs[0]!.legs[0]!.importedTo).toBe((await fs.stat(claudeFile)).size);
 
     // ---- nothing baton wrote holds the credential.
-    //
-    // Scoped deliberately. The seeded claude session contains the URI verbatim, because
-    // that is what the tool really recorded and baton did not put it there — pretending
-    // otherwise would make this assertion pass for the wrong reason. What must be clean is
-    // everything baton produced: its own store, the session it wrote for the other tool,
-    // and the bytes it appended to the session you already had.
     expect(await grep(path.join(root, 'baton'), SECRET), 'the run store').toEqual([]);
-    expect(await grep(path.join(root, 'codex'), SECRET), 'the session baton wrote').toEqual([]);
     expect(after.at(-1)!, 'the turn baton appended').not.toContain(SECRET);
   });
 
   it('does not grow the document on every round trip', async () => {
-    // Without the sentinel on what baton writes, the next import reads the handoff back
-    // in as a turn you typed, the following document quotes it, and three trips later
-    // most of the run is baton quoting itself.
+    // Without the sentinel on what baton writes — and on the prompt it sends — the next
+    // import reads the handoff back in as a turn you typed, the following document
+    // quotes it, and three trips later most of the run is baton quoting itself.
     await seedClaude();
+    const dir = path.join(root, 'codex', 'sessions', '2026', '12', '04');
+    await fs.mkdir(dir, { recursive: true });
+    const codexFile = path.join(dir, 'rollout-2026-12-04T10-00-00-cx-1.jsonl');
+
     const sizes: number[] = [];
     for (let i = 0; i < 3; i++) {
       const toCodex = await handTo(ctx, 'codex');
-      sizes.push(toCodex.doc.length);
-      await fs.appendFile(toCodex.to.path, jsonl([xMessage('assistant', `round ${i}`, 20 + i * 2)]));
+      const doc = toCodex.resume.args.at(-1)!;
+      sizes.push(doc.length);
+
+      // Codex writes the session the first time and appends to it afterwards.
+      const turn = [xMessage('user', doc, 10 + i * 3), xMessage('assistant', `round ${i}`, 11 + i * 3)];
+      if (i === 0) await fs.writeFile(codexFile, jsonl([xMeta('cx-1', cwd), ...turn]));
+      else await fs.appendFile(codexFile, jsonl(turn));
+
       const back = await handTo(ctx, 'claude');
       sizes.push(back.doc.length);
       await fs.appendFile(
-        back.to.path,
+        back.to!.path,
         jsonl([cUser(`and again ${i}`, { cwd, sessionId: 'claude-1', uuid: `x${i}`, parentUuid: 'u9' })]),
       );
     }
-    // Growth comes from real new turns, not from the document feeding on itself.
+
     expect(sizes).toHaveLength(6);
+    // Growth comes from real new turns, not from the document feeding on itself.
     expect(Math.max(...sizes)).toBeLessThan(sizes[0]! * 2.5);
 
     const events = await ctx.store.tailEvents((await ctx.store.forCwd(cwd))[0]!, 500);
     const carried = events.filter((e) => 'text' in e && e.text.includes('Carried over by baton'));
     expect(carried, 'baton never imports its own handoff').toEqual([]);
+    // And still one session per tool after three round trips.
+    expect((await ctx.store.forCwd(cwd))[0]!.legs).toHaveLength(2);
   });
 
   it('keeps two sessions in one directory as two runs that never see each other', async () => {

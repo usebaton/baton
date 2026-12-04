@@ -6,7 +6,7 @@
 
 [![license](https://img.shields.io/badge/license-MIT-black)](LICENSE)
 [![node](https://img.shields.io/badge/node-%E2%89%A520.11-black)](package.json)
-[![tests](https://img.shields.io/badge/tests-318%20passing-black)](test)
+[![tests](https://img.shields.io/badge/tests-314%20passing-black)](test)
 
 </div>
 
@@ -161,7 +161,7 @@ logic go over.
 
 ```sh
 npm install
-npm test     # 318 tests
+npm test     # 314 tests
 npm run lint
 npm run build
 ```

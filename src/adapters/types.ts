@@ -67,6 +67,16 @@ export interface Adapter {
   list(cwd: string, limit?: number): Promise<Session[]>;
   find(cwd: string, sessionId: string): Promise<Session | null>;
 
+  /**
+   * The carried document this session opens with, if it opens with one.
+   *
+   * `read` deliberately skips a carried turn — that is what stops a handoff being read
+   * back as something you said — so it cannot answer this. Adoption needs it: a session a
+   * prompt handoff produced is recognised by the document it begins with, since baton
+   * never learns the id the tool chose for it.
+   */
+  carriedDoc(session: Session): Promise<string | null>;
+
   /** Stream records added since byte `from`, normalizing each into baton's vocabulary. */
   read(session: Session, from: number, visit: (r: Raw) => void | Promise<void>): Promise<ReadResult>;
 
@@ -81,8 +91,40 @@ export interface Adapter {
   /** Write a new session carrying `doc`, and optionally a tail of the conversation. */
   create(doc: string, tail: readonly Event[], ctx: WriteContext): Promise<Session>;
 
+  /**
+   * Whether this tool takes delivery by being *launched with* the document, rather than
+   * by having it written into its session file.
+   *
+   * The two tools differ on something that looks like an implementation detail and is
+   * not: whether the session file is the source of truth for what the tool shows you.
+   *
+   * Claude Code's is. Appending a turn to its JSONL and resuming shows that turn, and a
+   * resumed session answers from it — both verified against the real tool.
+   *
+   * Codex's is not. Its rollout is a log; the interface renders from a SQLite projection
+   * of it, and a synthesized rollout that satisfies every structural check still opens an
+   * empty window. Four layers were added in turn — the API records, the view records, the
+   * turn boundaries, the full session_meta — and each one moved a measurement without
+   * fixing the window. There is at least one more layer, and guessing at it is a bet
+   * placed on undocumented storage.
+   *
+   * So for Codex baton stops imitating and uses the tool's own entry point, which takes
+   * the document as a prompt. Codex then writes the rollout, the projection, the catalog
+   * and anything else there is, correctly by construction.
+   */
+  readonly deliversByPrompt: boolean;
+
   /** What to run to pick the session back up, interactively. */
   resumeCommand(session: Session): { bin: string; args: string[] };
+
+  /**
+   * The command that carries `doc` into `session`, or into a new session when null.
+   *
+   * Only meaningful when `deliversByPrompt`. The document goes in argv: it is capped at
+   * 24,000 characters and ARG_MAX is a megabyte, and a prompt on stdin is consumed as
+   * the whole input rather than as the first turn of an interactive session.
+   */
+  carryCommand(session: Session | null, doc: string): { bin: string; args: string[] };
 
   /**
    * What to run to ask this session one question and read the answer.

@@ -519,316 +519,48 @@ describe('reading a Codex session', () => {
   });
 });
 
-describe('writing into a Codex session', () => {
-  it('appends with the next ordinal, so nothing shares a position', async () => {
-    const file = await putCodex('x1', [xMeta('x1'), xMessage('user', 'one', 1), xMessage('assistant', 'two', 7)]);
-    const s = (await codex.find(CWD, 'x1'))!;
-    const { from, to } = await codex.append(s, '## Carried over\nthe plan', { cwd: CWD });
-
-    expect(from).toBe(s.size);
-    expect(to).toBe((await fs.stat(file)).size);
-    const added = (await fs.readFile(file, 'utf8'))
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> })
-      .filter((r) => r.ordinal > 7);
-
-    // A whole turn is appended, not a bare message: the interface groups by turn.
-    expect(added.map((r) => `${r.type}/${r.payload.type ?? ''}`)).toEqual([
-      'event_msg/task_started',
-      'response_item/message',
-      'event_msg/item_completed',
-      'event_msg/task_complete',
-    ]);
-    // Continuing the sequence from the highest ordinal already in the file, uniquely.
-    expect(added.map((r) => r.ordinal)).toEqual([8, 9, 10, 11]);
-
-    const msg = added.find((r) => r.type === 'response_item')!.payload as {
-      role: string;
-      content: { text: string }[];
-    };
-    expect(msg.role).toBe('user');
-    expect(msg.content[0]!.text).toContain('the plan');
+describe('handing a task to Codex', () => {
+  it('refuses to write a session, and says why', async () => {
+    // Built twice over and neither worked. A synthesized rollout passes every structural
+    // check available — session_meta inherited field for field, response_item records
+    // for the model, event_msg/item_completed for the view, task_started/task_complete
+    // so the SQLite projection builds thread_turns — and `codex resume` still opens an
+    // empty window. Each layer moved a measurement in that projection and none fixed the
+    // window, so there is another layer and guessing at it is a bet on undocumented
+    // storage.
+    expect(codex.deliversByPrompt).toBe(true);
+    await expect(codex.create()).rejects.toThrow(/prompt/);
+    await expect(codex.append()).rejects.toThrow(/prompt/);
   });
 
-  it('does not read its own handoff back in', async () => {
-    const s = await codex.create('## Carried over\nthe goal', [], { cwd: CWD });
-    expect((await all(codex, CWD, s.sessionId)).events).toEqual([]);
-    await codex.append((await codex.find(CWD, s.sessionId))!, 'again', { cwd: CWD });
-    expect((await all(codex, CWD, s.sessionId)).events).toEqual([]);
+  it('carries the document through Codex’s own CLI', async () => {
+    // Codex then writes the rollout, the projection, the catalog and whatever else
+    // exists, correctly by construction.
+    await putCodex('x1', [xMeta('x1'), xMessage('user', 'earlier work', 1)]);
+    const existing = await codex.find(CWD, 'x1');
+
+    const fresh = codex.carryCommand(null, 'the document');
+    expect(fresh).toEqual({ bin: 'codex', args: ['the document'] });
+
+    const resumed = codex.carryCommand(existing, 'the document');
+    expect(resumed).toEqual({ bin: 'codex', args: ['resume', 'x1', 'the document'] });
   });
 
-  it('creates a rollout with the session_meta Codex needs to place it', async () => {
-    const s = await codex.create(
-      'doc',
-      [
-        { kind: 'user', text: 'do it', at: '2026-12-02T10:00:00.000Z', leg: 'l1' },
-        { kind: 'agent', text: 'did', at: '2026-12-02T10:01:00.000Z', leg: 'l1' },
-      ],
-      { cwd: CWD },
-    );
-    const records = (await fs.readFile(s.path, 'utf8'))
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: { cwd?: string; role?: string } });
+  it('recognises the session a handoff produced by the document it opens with', async () => {
+    // baton never learns the id — codex chooses it — so this is how the session gets
+    // attached to the run it belongs to.
+    const doc = '<!-- baton:carried -->\n# Carried over by baton\n\nthe goal';
+    await putCodex('x1', [xMeta('x1'), xMessage('user', doc, 1), xMessage('assistant', 'done', 2)]);
+    expect(await codex.carriedDoc((await codex.find(CWD, 'x1'))!)).toBe(doc);
 
-    expect(records[0]!.type).toBe('session_meta');
-    expect(records[0]!.payload.cwd).toBe(CWD);
-    // Each turn is a pair, so ordinals advance by two — and stay unique and in order,
-    // which is what they are for.
-    const ordinals = records.map((r) => r.ordinal);
-    expect(ordinals).toEqual([...ordinals].sort((a, b) => a - b));
-    expect(new Set(ordinals).size).toBe(ordinals.length);
-    expect(records.filter((r) => r.type === 'response_item').map((r) => r.payload.role)).toEqual([
-      'user',
-      'user',
-      'assistant',
-    ]);
-    expect(await codex.find(CWD, s.sessionId)).not.toBeNull();
-    expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
-  });
-
-  it('wraps each turn in the records the interface groups by', async () => {
-    // The interface renders by *turn*, not by message. Codex projects the rollout into a
-    // SQLite history, and items with no turn to belong to draw as an empty window.
-    // Measured: six items landed from baton's rollout and `thread_turns` had zero rows,
-    // so `codex resume` showed nothing while `codex exec resume` answered correctly.
-    await putCodex('real-one', [
-      {
-        type: 'session_meta',
-        ordinal: 0,
-        timestamp: '2026-12-03T10:00:00.000Z',
-        payload: { id: 'real-one', session_id: 'real-one', cwd: CWD, model_provider: 'openai' },
-      },
-      {
-        type: 'turn_context',
-        ordinal: 1,
-        timestamp: '2026-12-03T10:00:00.000Z',
-        payload: {
-          turn_id: 'old',
-          cwd: '/elsewhere',
-          model: 'gpt-6-luna',
-          sandbox_policy: { type: 'workspace-write' },
-        },
-      },
-      xMessage('user', 'hello', 2),
-    ]);
-
-    const made = await codex.create('## Carried over\nthe goal', [], { cwd: CWD });
-    const records = (await fs.readFile(made.path, 'utf8'))
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
-
-    const kinds = records.map((r) => `${r.type}/${r.payload.type ?? ''}`);
-    expect(kinds).toEqual([
-      'session_meta/',
-      'event_msg/task_started',
-      'turn_context/',
-      'response_item/message',
-      'event_msg/item_completed',
-      'event_msg/task_complete',
-    ]);
-
-    // One turn id ties the boundary records and the context together.
-    const started = records.find((r) => r.payload.type === 'task_started')!.payload;
-    const done = records.find((r) => r.payload.type === 'task_complete')!.payload;
-    const context = records.find((r) => r.type === 'turn_context')!.payload;
-    expect(done.turn_id).toBe(started.turn_id);
-    expect(context.turn_id).toBe(started.turn_id);
-    expect(started.root_turn_id).toBe(started.turn_id);
-
-    // turn_context is inherited for its configuration and corrected for this directory.
-    expect(context.model).toBe('gpt-6-luna');
-    expect(context.sandbox_policy).toEqual({ type: 'workspace-write' });
-    expect(context.cwd).toBe(CWD);
-
-    // Seconds on the task boundary, milliseconds on the item — as in the real records.
-    expect(String(started.started_at)).toMatch(/^\d{10}$/);
-    const item = records.find((r) => r.payload.type === 'item_completed')!.payload;
-    expect(String(item.started_at_ms)).toMatch(/^\d{13}$/);
-  });
-
-  it('gives the tail a turn per exchange, so it reads as a conversation', async () => {
-    const made = await codex.create(
-      'doc',
-      [
-        { kind: 'user', text: 'asked', at: '2026-12-03T00:00:00Z', leg: 'l' },
-        { kind: 'agent', text: 'answered', at: '2026-12-03T00:01:00Z', leg: 'l' },
-        { kind: 'user', text: 'asked again', at: '2026-12-03T00:02:00Z', leg: 'l' },
-      ],
-      { cwd: CWD },
-    );
-    const records = (await fs.readFile(made.path, 'utf8'))
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
-
-    const starts = records.filter((r) => r.payload.type === 'task_started');
-    const ends = records.filter((r) => r.payload.type === 'task_complete');
-    // The handoff, then the exchange, then the trailing question.
-    expect(starts).toHaveLength(3);
-    expect(ends).toHaveLength(3);
-    expect(new Set(starts.map((r) => r.payload.turn_id)).size).toBe(3);
-    // The turn that had a reply records it; the ones that did not say so.
-    expect(ends.map((r) => r.payload.last_agent_message)).toEqual(['', 'answered', '']);
-    // Ordinals stay unique and ordered across every record of every turn.
-    const ordinals = records.map((r) => r.ordinal);
-    expect(ordinals).toEqual([...ordinals].sort((a, b) => a - b));
-    expect(new Set(ordinals).size).toBe(ordinals.length);
-  });
-
-  it('writes the event the interface draws as well as the one the model reads', async () => {
-    // A Codex rollout carries each turn twice: `response_item` goes back to the API and
-    // `event_msg / item_completed` is what the TUI replays to put the conversation on
-    // screen. Writing only the first produced a session where the model had the handoff
-    // and the window was empty — `codex exec resume` answered from it correctly while
-    // `codex resume` showed nothing.
-    const made = await codex.create(
-      '## Carried over\nthe goal',
-      [
-        { kind: 'user', text: 'what I said', at: '2026-12-03T00:00:00Z', leg: 'l' },
-        { kind: 'agent', text: 'what it replied', at: '2026-12-03T00:01:00Z', leg: 'l' },
-      ],
-      { cwd: CWD },
-    );
-
-    const records = (await fs.readFile(made.path, 'utf8'))
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
-
-    const items = records.filter((r) => r.type === 'response_item');
-    const drawn = records.filter((r) => r.payload.type === 'item_completed');
-    expect(items).toHaveLength(3);
-    expect(drawn).toHaveLength(3);
-
-    const kinds = drawn.map((r) => (r.payload.item as { type: string }).type);
-    expect(kinds).toEqual(['UserMessage', 'UserMessage', 'AgentMessage']);
-
-    // Shaped like the real thing, field for field.
-    const first = drawn[0]!.payload as Record<string, unknown>;
-    expect(first.type).toBe('item_completed');
-    expect(first.thread_id).toBe(made.sessionId);
-    expect(typeof first.turn_id).toBe('string');
-    expect(typeof first.started_at_ms).toBe('number');
-    expect((first.item as { content: { type: string; text: string }[] }).content[0]).toMatchObject({
-      type: 'text',
-      text: expect.stringContaining('the goal'),
-    });
-
-    // Ordinals stay unique across both kinds.
-    const ordinals = records.map((r) => r.ordinal);
-    expect(new Set(ordinals).size).toBe(ordinals.length);
-  });
-
-  it('still counts a turn once when reading what it wrote', async () => {
-    // Writing both kinds and reading both would double every turn. Reading skips
-    // event_msg, which is the whole reason it can be written safely.
-    const made = await codex.create(
-      '## Carried over\ndoc',
-      [{ kind: 'user', text: 'the only turn', at: '2026-12-03T00:00:00Z', leg: 'l' }],
-      { cwd: CWD },
-    );
-    const { events } = await all(codex, CWD, made.sessionId);
-    expect(events.filter((e) => 'text' in e && e.text === 'the only turn')).toHaveLength(1);
-  });
-
-  it('carries the environment forward in session_meta, or codex refuses the first turn', async () => {
-    // A rollout without `model_provider` loads and then fails with
-    //   Model provider unavailable — this chat uses model provider "",
-    //   which is no longer configured
-    // Inherited rather than hardcoded: hardcoding "openai" fixes that one field and
-    // still gets the CLI version, the originator and the history mode wrong, and goes
-    // stale the next time Codex adds one.
-    await putCodex('real-one', [
-      {
-        type: 'session_meta',
-        ordinal: 0,
-        timestamp: '2026-12-02T10:00:00.000Z',
-        payload: {
-          id: 'real-one',
-          session_id: 'real-one',
-          cwd: CWD,
-          model_provider: 'openai',
-          cli_version: '0.172.0',
-          originator: 'codex_cli_rs',
-          source: 'cli',
-          thread_source: 'user',
-          history_mode: 'paginated',
-          creator_user_id: 'user-abc',
-        },
-      },
-      xMessage('user', 'hello', 1),
-    ]);
-
-    const made = await codex.create('doc', [], { cwd: CWD });
-    const meta = JSON.parse((await fs.readFile(made.path, 'utf8')).split('\n')[0]!) as {
-      payload: Record<string, unknown>;
-    };
-    expect(meta.payload).toMatchObject({
-      model_provider: 'openai',
-      cli_version: '0.172.0',
-      originator: 'codex_cli_rs',
-      source: 'cli',
-      thread_source: 'user',
-      history_mode: 'paginated',
-      creator_user_id: 'user-abc',
-    });
-    // The per-session half is fresh, not copied.
-    expect(meta.payload.id).toBe(made.sessionId);
-    expect(meta.payload.session_id).toBe(made.sessionId);
-    expect(meta.payload.cwd).toBe(CWD);
-    expect(meta.payload.runtime_workspace_roots).toEqual([CWD]);
-  });
-
-  it('does not inherit from a rollout baton wrote, which would propagate its own mistake', async () => {
-    const first = await codex.create('doc', [], { cwd: CWD });
-    const second = await codex.create('doc', [], { cwd: CWD });
-    for (const s of [first, second]) {
-      const meta = JSON.parse((await fs.readFile(s.path, 'utf8')).split('\n')[0]!) as {
-        payload: Record<string, unknown>;
-      };
-      // With nothing of Codex's to copy, the observed defaults — never a blank provider.
-      expect(meta.payload.model_provider).toBe('openai');
-      expect(meta.payload.originator).not.toBe('baton');
-    }
-  });
-
-  it('writes no message id, because the API rejects one it did not issue', async () => {
-    // Found by resuming a baton-written rollout for real. Every message in a rollout
-    // Codex wrote itself carries an id, which makes it look required; those ids came
-    // back from the API. A fabricated one is replayed as a user-supplied input item id
-    // and the request fails with 400 unsupported_parameter — "This request does not
-    // support user-supplied input item IDs." The session loads, shows the right workdir
-    // and session id, and then dies on the first turn.
-    const created = await codex.create('doc', [{ kind: 'user', text: 'hi', at: '2026-12-02T10:00:00Z', leg: 'l' }], {
-      cwd: CWD,
-    });
-    const file = await putCodex('x1', [xMeta('x1'), xMessage('user', 'one', 1)]);
-    await codex.append((await codex.find(CWD, 'x1'))!, 'doc', { cwd: CWD });
-
-    const items = async (p: string) =>
-      (await fs.readFile(p, 'utf8'))
-        .trim()
-        .split('\n')
-        .map((l) => JSON.parse(l) as { type: string; payload: Record<string, unknown> })
-        .filter((l) => l.type === 'response_item');
-
-    // Everything in a session baton created is baton's.
-    const mine = await items(created.path);
-    expect(mine.length).toBeGreaterThan(0);
-    for (const item of mine) expect(item.payload).not.toHaveProperty('id');
-
-    // In a session Codex wrote, only the record baton appended. The fixture's own
-    // records carry an id because real Codex records do, and that is correct.
-    const appended = (await items(file)).at(-1)!;
-    expect(appended.payload).not.toHaveProperty('id');
-    expect(appended.payload.role).toBe('user');
+    // A session that opens with something you typed is not one of baton's.
+    await putCodex('x2', [xMeta('x2'), xMessage('user', 'I started this myself', 1)]);
+    expect(await codex.carriedDoc((await codex.find(CWD, 'x2'))!)).toBeNull();
   });
 
   it('names the command that resumes it', async () => {
-    const s = await codex.create('doc', [], { cwd: CWD });
-    expect(codex.resumeCommand(s)).toEqual({ bin: 'codex', args: ['resume', s.sessionId] });
+    await putCodex('x1', [xMeta('x1'), xMessage('user', 'hi', 1)]);
+    const s = (await codex.find(CWD, 'x1'))!;
+    expect(codex.resumeCommand(s)).toEqual({ bin: 'codex', args: ['resume', 'x1'] });
   });
 });

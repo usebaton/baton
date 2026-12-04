@@ -59,6 +59,26 @@ export const Committed = z.object({
 });
 export type Committed = z.infer<typeof Committed>;
 
+/**
+ * A handoff delivered as a prompt, waiting for the tool to make the session.
+ *
+ * A tool that takes the document as a prompt does not have a session until it runs, so
+ * there is no leg to record at handoff time. Without remembering that a handoff happened,
+ * the session the tool eventually writes looks like an unrelated conversation: naming it
+ * starts a *second* run, and the first run's ledger — the goal, the decisions, the dead
+ * ends — stays behind in the one you walked away from.
+ *
+ * `docSha` is how the session is recognised later. The tool records the document as the
+ * first thing you said, so a session of that tool whose opening turn hashes to this is
+ * the one this handoff produced.
+ */
+export const Pending = z.object({
+  tool: Tool,
+  at: z.string(),
+  docSha: z.string(),
+});
+export type Pending = z.infer<typeof Pending>;
+
 /** One piece of work, tracked across however many tools and sessions it takes. */
 export const Run = z.object({
   version: z.literal(1),
@@ -68,6 +88,8 @@ export const Run = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   legs: z.array(Leg),
+  /** Prompt handoffs whose session has not appeared yet. */
+  pending: z.array(Pending).default([]),
   committed: Committed.default({ events: 0, eventBytes: 0, ledgerBytes: 0 }),
 });
 export type Run = z.infer<typeof Run>;

@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { ClaudeAdapter } from './adapters/claude.js';
 import { CodexAdapter } from './adapters/codex.js';
 import { isLive, liveSession } from './adapters/live.js';
-import type { Adapter, Session } from './adapters/types.js';
+import { MARK, type Adapter, type Session } from './adapters/types.js';
 import { collectChecks } from './handoff/checks.js';
 import { type Git, gitInfo } from './handoff/git.js';
 import { isHandoffAnswer } from './ledger/ask.js';
@@ -52,6 +53,14 @@ export interface Row {
  * wrong for every other terminal you have open.
  */
 export async function survey(ctx: Context): Promise<Row[]> {
+  // Adopt first, so the listing can group a session a prompt handoff produced with the
+  // task it belongs to. This is the one mutation a listing performs, and it only ever
+  // attaches a session baton itself caused to exist — showing those as unrelated is the
+  // confusion the grouping was added to remove.
+  for (const run of await ctx.store.forCwd(ctx.cwd)) {
+    if (run.pending.length > 0) await adoptPending(ctx, run.id);
+  }
+
   const sessions: Session[] = [];
   for (const tool of TOOLS) sessions.push(...(await ctx.adapters[tool].list(ctx.cwd)));
   sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -119,6 +128,12 @@ export async function sync(ctx: Context, want?: { tool?: Tool; session?: string 
   const created = run === null;
   if (!run) run = await ctx.store.create(ctx.cwd, await titleFor(ctx, session));
 
+  // Before importing, see whether a prompt handoff has produced its session yet.
+  if (run.pending.length > 0) {
+    await adoptPending(ctx, run.id);
+    run = (await ctx.store.load(run.id)) ?? run;
+  }
+
   const out = await ctx.store.withRun(run.id, async (r) => {
     const redactor = await redactorFor_(ctx, r);
     let added = 0;
@@ -183,6 +198,48 @@ export async function sync(ctx: Context, want?: { tool?: Tool; session?: string 
       .map(([tool, ids]) => ({ tool, sessions: ids.length })),
   };
 }
+
+function shaOf(text: string): string {
+  return createHash('sha1').update(text).digest('hex');
+}
+
+/**
+ * Attach the session a prompt handoff produced, once the tool has made it.
+ *
+ * The tool records the handoff document as the first thing you said, so a session of
+ * that tool whose opening turn hashes to the one baton sent is the session this handoff
+ * produced. Matched by hash rather than by id, because baton never learns the id — the
+ * tool chooses it — and by the opening turn rather than by timing, because two handoffs
+ * minutes apart would be indistinguishable otherwise.
+ */
+export async function adoptPending(ctx: Context, runId: string): Promise<Tool[]> {
+  const adopted: Tool[] = [];
+  await ctx.store.withRun(runId, async (run) => {
+    for (const want of [...run.pending]) {
+      const adapter = ctx.adapters[want.tool];
+      for (const s of await adapter.list(ctx.cwd)) {
+        if (run.legs.some((l) => l.tool === s.tool && l.sessionId === s.sessionId)) continue;
+        if (s.updatedAt < want.at) continue;
+        const opened = await adapter.carriedDoc(s);
+        if (opened === null || shaOf(opened) !== want.docSha) continue;
+        run.legs.push({
+          tool: s.tool,
+          sessionId: s.sessionId,
+          path: s.path,
+          startedAt: s.startedAt,
+          importedTo: 0,
+          eventStart: run.committed.events,
+          seededFrom: { tool: want.tool, sessionId: s.sessionId },
+        });
+        run.pending = run.pending.filter((x) => x !== want);
+        adopted.push(want.tool);
+        break;
+      }
+    }
+  });
+  return adopted;
+}
+
 
 function legId(s: Session): string {
   return `${s.tool}:${s.sessionId}`;
@@ -319,11 +376,21 @@ export async function runNamed(ctx: Context, id: string): Promise<Run | null> {
 export interface Handoff {
   run: Run;
   from: Session | null;
-  to: Session;
-  /** `continue` appended to a session the tool already had; `fresh` wrote a new one. */
-  mode: 'continue' | 'fresh';
+  /**
+   * The session the document was written into, or null when the tool takes delivery by
+   * being launched with it and so has not created one yet.
+   */
+  to: Session | null;
+  /**
+   * `continue` appended to a session the tool already had; `fresh` wrote a new one;
+   * `prompt` wrote nothing and hands the document to the tool's own entry point.
+   */
+  mode: 'continue' | 'fresh' | 'prompt';
+  /** What to run. For `prompt` this carries the document; otherwise it resumes. */
   resume: { bin: string; args: string[] };
   doc: string;
+  /** Where the document was written, for a `prompt` handoff you want to run by hand. */
+  docPath?: string;
   redacted: Hit[];
   transcript?: string;
 }
@@ -389,8 +456,9 @@ export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}):
 
     const existing = opts.fresh ? undefined : legFor(run, to);
     const target = existing ? await ctx.adapters[to].find(ctx.cwd, existing.sessionId) : null;
-    // The one session baton must not write to is the one it is running inside.
-    if (target && isLive(target)) throw new SessionLive(target);
+    // The one session baton must not write to is the one it is running inside. A tool
+    // that takes delivery by prompt is exempt: it is not baton doing the writing.
+    if (target && isLive(target) && !ctx.adapters[to].deliversByPrompt) throw new SessionLive(target);
 
     const away = await outgoing(ctx, run, to);
     const doc = renderDoc({
@@ -406,6 +474,37 @@ export async function handTo(ctx: Context, to: Tool, opts: HandoffOptions = {}):
     });
 
     const ctxFor = { cwd: ctx.cwd, gitBranch: git?.branch };
+
+    // A tool whose interface does not read its own session file takes the document as a
+    // prompt instead. baton writes nothing into it and records no leg: the session does
+    // not exist until the tool makes it, and the next import adopts it by the sentinel.
+    if (ctx.adapters[to].deliversByPrompt) {
+      // Marked, for the same reason a written document is: the tool records this as the
+      // first thing you said, and without the sentinel the next import reads the whole
+      // handoff back in as a turn of yours.
+      const prompt = `${MARK}\n${doc}`;
+      const docPath = await ctx.store.writeHandoff(run.id, to, prompt);
+      // Remembered, so the session the tool eventually writes can be recognised as part
+      // of this run. Without it the two halves of one task become two runs, and the
+      // ledger stays behind in the one you walked away from.
+      run.pending = [
+        ...run.pending.filter((x) => x.tool !== to),
+        { tool: to, at: new Date().toISOString(), docSha: shaOf(prompt) },
+      ];
+      await appendReceipt(ctx.store.dir(run.id), redactor.hits());
+      return {
+        run,
+        from: away,
+        to: null,
+        mode: 'prompt' as const,
+        resume: ctx.adapters[to].carryCommand(target, prompt),
+        doc: prompt,
+        docPath,
+        redacted: redactor.hits(),
+        ...(transcript === undefined ? {} : { transcript }),
+      };
+    }
+
     let session: Session;
     let mode: 'continue' | 'fresh';
     if (target) {

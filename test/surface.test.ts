@@ -272,26 +272,23 @@ describe('forget', () => {
   });
 
   it('--sessions is named in the dry run and deletes only what baton wrote', async () => {
+    // Claude, because that is the tool baton writes sessions for; --fresh is the path
+    // that makes one.
     await seed('c1');
-    const handed = await run('codex', '--no-ask', '--no-launch');
-    const written = handed.match(/codex resume ([0-9a-f-]{36})/)![1]!;
-    expect(await run('forget', '--sessions')).toMatch(/session file baton wrote/);
+    const handed = await run('claude', '--no-ask', '--no-launch', '--fresh');
+    const written = handed.match(/claude --resume ([0-9a-f-]{36})/)![1]!;
+    const dir = path.join(root, 'claude', 'projects', encodeCwd(cwd));
+    expect(await fs.stat(path.join(dir, `${written}.jsonl`))).toBeTruthy();
 
+    expect(await run('forget', '--sessions')).toMatch(/session file baton wrote/);
     await run('forget', '--sessions', '-y');
-    const left: string[] = [];
-    const walk = async (d: string): Promise<void> => {
-      for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) {
-        if (e.isDirectory()) await walk(path.join(d, e.name));
-        else left.push(e.name);
-      }
-    };
-    await walk(path.join(root, 'codex'));
+
     expect(
-      left.some((n) => n.includes(written)),
-      'the session baton wrote is gone',
-    ).toBe(false);
+      await fs.stat(path.join(dir, `${written}.jsonl`)).catch(() => null),
+      'the one baton wrote is gone',
+    ).toBeNull();
     // The one you started is never touched.
-    expect(await fs.stat(path.join(root, 'claude', 'projects', encodeCwd(cwd), 'c1.jsonl'))).toBeTruthy();
+    expect(await fs.stat(path.join(dir, 'c1.jsonl'))).toBeTruthy();
   });
 
   it('takes an id positionally', async () => {
@@ -359,8 +356,14 @@ describe('claude and codex', () => {
   it('--no-launch writes the handoff and names the command instead of opening it', async () => {
     await seed('c1');
     const text = await run('codex', '--no-ask', '--no-launch');
-    expect(text).toMatch(/Carried claude c1 into codex [0-9a-f]{8}/);
-    expect(text).toContain('Pick it up with: codex resume');
+    expect(text).toContain('Ready to carry claude c1 into codex.');
+    expect(text).toMatch(/Pick it up with: codex "\$\(cat .*handoff-codex\.md\)"/);
+    // The document is on disk, so an interrupted launch does not lose a handoff that
+    // cost a model turn to make.
+    const [id] = await fs.readdir(path.join(process.env.BATON_HOME!, 'runs'));
+    const doc = await fs.readFile(path.join(process.env.BATON_HOME!, 'runs', id!, 'handoff-codex.md'), 'utf8');
+    expect(doc).toContain('<!-- baton:carried -->');
+    expect(doc).toContain('task c1');
   });
 
   it('--no-ask spends no model turn', async () => {
@@ -369,22 +372,22 @@ describe('claude and codex', () => {
     expect(stderr()).not.toContain('asking');
   });
 
-  it('--fresh writes a second session rather than continuing the first', async () => {
+  it('--fresh starts a new session rather than continuing the one that exists', async () => {
+    // Claude, because that is the tool baton writes sessions for. Handing a task to the
+    // tool it is already in is refused without --fresh.
     await seed('c1');
-    const first = await run('codex', '--no-ask', '--no-launch');
-    const a = first.match(/codex resume ([0-9a-f-]{36})/)![1]!;
-    const second = await run('codex', '--no-ask', '--no-launch', '--fresh');
-    const b = second.match(/codex resume ([0-9a-f-]{36})/)![1]!;
-    expect(b).not.toBe(a);
-    expect(second).toContain('a new codex session');
+    expect(await run('claude', '--no-ask', '--no-launch')).toContain('already claude');
+    const fresh = await run('claude', '--no-ask', '--no-launch', '--fresh');
+    expect(fresh).toContain('a new claude session');
+    expect(fresh).not.toContain('claude --resume c1');
   });
 
   it('--transcript writes the whole conversation and points at it', async () => {
     await seed('c1', 10);
     const text = await run('codex', '--no-ask', '--no-launch', '--transcript');
-    const file = path.join(process.env.BATON_HOME!, 'runs');
-    const [id] = await fs.readdir(file);
-    const transcript = path.join(file, id!, 'transcript.md');
+    const runs = path.join(process.env.BATON_HOME!, 'runs');
+    const [id] = await fs.readdir(runs);
+    const transcript = path.join(runs, id!, 'transcript.md');
     expect(await fs.stat(transcript)).toBeTruthy();
     expect(await fs.readFile(transcript, 'utf8')).toContain('task c1');
     expect(text).toContain('Full conversation at');

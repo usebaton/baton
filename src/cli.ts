@@ -208,22 +208,30 @@ function newest(group: readonly Row[]): string {
   return group.reduce((best, r) => (r.session.updatedAt > best ? r.session.updatedAt : best), '');
 }
 
-function printHandoff(h: Handoff, launched: boolean): void {
+function printHandoff(h: Handoff, tool: Tool, launched: boolean): void {
   // One sentence that says what happened, in the order it happened: where it came from,
   // where it went, and whether that is a session you already had.
   const from = h.from ? `${h.from.tool} ${h.from.sessionId.slice(0, 8)}` : 'this run';
-  const to = `${bold(h.to.tool)} ${h.to.sessionId.slice(0, 8)}`;
-  out(
-    h.mode === 'continue'
-      ? `Carried ${from} into ${to} — the session ${h.to.tool} already had.`
-      : `Carried ${from} into ${to} — a new ${h.to.tool} session.`,
-  );
-  if (h.mode === 'continue') {
-    out(dim('  Everything that was already in it is untouched; only the new turns were appended.'));
-  } else if (h.run.legs.filter((l) => l.tool === h.to.tool).length > 1) {
-    // Explaining the extra row that is about to appear in `baton status`, before it
-    // appears and prompts the question.
-    out(dim(`  --fresh was used, so this run now has more than one ${h.to.tool} session.`));
+  if (h.to === null) {
+    // Nothing was written into the tool. Say that plainly rather than implying a session
+    // exists: it does not until the tool makes one.
+    out(`Ready to carry ${from} into ${bold(tool)}.`);
+    out(dim(`  ${tool} takes the handoff as a prompt, so it writes the session itself.`));
+  } else {
+    const to = `${bold(h.to.tool)} ${h.to.sessionId.slice(0, 8)}`;
+    const target = h.to.tool;
+    out(
+      h.mode === 'continue'
+        ? `Carried ${from} into ${to} — the session ${target} already had.`
+        : `Carried ${from} into ${to} — a new ${target} session.`,
+    );
+    if (h.mode === 'continue') {
+      out(dim('  Everything that was already in it is untouched; only the new turns were appended.'));
+    } else if (h.run.legs.filter((l) => l.tool === target).length > 1) {
+      // Explaining the extra row that is about to appear in `baton status`, before it
+      // appears and prompts the question.
+      out(dim(`  --fresh was used, so this run now has more than one ${target} session.`));
+    }
   }
   if (h.redacted.length > 0) {
     const kinds = new Map<string, number>();
@@ -238,7 +246,14 @@ function printHandoff(h: Handoff, launched: boolean): void {
   if (!launched) {
     const { bin, args } = h.resume;
     out('');
-    out(`Pick it up with: ${bold(`${bin} ${args.join(' ')}`)}`);
+    if (h.mode === 'prompt' && h.docPath) {
+      // The document is thousands of characters, so printing the literal command would
+      // print the whole thing. Reading it from the file is the same command, pasteable.
+      const rest = args.slice(0, -1).join(' ');
+      out(`Pick it up with: ${bold(`${bin}${rest ? ` ${rest}` : ''} "$(cat ${h.docPath})"`)}`);
+    } else {
+      out(`Pick it up with: ${bold(`${bin} ${args.join(' ')}`)}`);
+    }
   }
 }
 
@@ -438,7 +453,7 @@ export async function main(argv: readonly string[]): Promise<void> {
             ...(opts.fresh ? { fresh: true } : {}),
             ...(opts.transcript ? { withTranscript: true } : {}),
           });
-          printHandoff(h, opts.launch);
+          printHandoff(h, tool, opts.launch);
           if (opts.launch) {
             const { bin, args } = h.resume;
             process.exitCode = await launch(bin, args);
@@ -562,11 +577,15 @@ export async function main(argv: readonly string[]): Promise<void> {
         fresh: true,
         ...(program.opts().session ? { session: program.opts().session } : {}),
       });
-      await ctx.store.withRun(h.run.id, async (r) => {
-        r.legs = r.legs.filter((l) => l.sessionId !== h.to.sessionId);
-      });
-      const { promises: fs } = await import('node:fs');
-      await fs.rm(h.to.path, { force: true });
+      // A prompt handoff writes no session, so there is nothing to undo.
+      if (h.to) {
+        const written = h.to;
+        await ctx.store.withRun(h.run.id, async (r) => {
+          r.legs = r.legs.filter((l) => l.sessionId !== written.sessionId);
+        });
+        const { promises: fs } = await import('node:fs');
+        await fs.rm(written.path, { force: true });
+      }
       out(h.doc);
     });
 

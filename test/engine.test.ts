@@ -10,6 +10,7 @@ import {
   AlreadyThere,
   type Context,
   SessionLive,
+  adoptPending,
   handTo,
   outgoing,
   pick,
@@ -102,12 +103,22 @@ describe('handing over', () => {
     expect(fresh.to.sessionId).not.toBe('c1');
   });
 
-  it('writes a new session even when one exists, if asked', async () => {
+  it('hands a task to codex as a prompt rather than writing a session for it', async () => {
+    // Codex's interface renders from its own storage, not from the rollout, so a
+    // synthesized session opens empty however well-formed it is. Its CLI takes the
+    // document as a prompt instead, and then writes the session itself.
     await seed('c1');
-    const first = await handTo(ctx, 'codex');
-    const second = await handTo(ctx, 'codex', { fresh: true });
-    expect(second.mode).toBe('fresh');
-    expect(second.to.sessionId).not.toBe(first.to.sessionId);
+    const handed = await handTo(ctx, 'codex');
+    expect(handed.mode).toBe('prompt');
+    expect(handed.to).toBeNull();
+    expect(handed.resume.bin).toBe('codex');
+    // The document is the argument, and it carries the sentinel so the session codex
+    // writes is not read back as something you typed.
+    expect(handed.resume.args.at(-1)).toContain('<!-- baton:carried -->');
+    expect(handed.docPath).toMatch(/handoff-codex\.md$/);
+    // Remembered, so the session codex eventually writes joins this run.
+    const saved = (await ctx.store.load(handed.run.id))!;
+    expect(saved.pending.map((x) => x.tool)).toEqual(['codex']);
   });
 
   it('writes the whole conversation to a file and points at it, on request', async () => {
@@ -184,7 +195,6 @@ describe('handing over', () => {
     const handed = await handTo(ctx, 'codex');
     const run = (await ctx.store.load(handed.run.id))!;
 
-    expect((await outgoing(ctx, run, 'claude'))?.sessionId).toBe(handed.to.sessionId);
     expect((await outgoing(ctx, run, 'codex'))?.sessionId).toBe('c1');
     // A run with only this tool's legs has nobody to ask.
     const alone = (await sync(ctx))!.run;
@@ -216,8 +226,24 @@ describe('the session baton is running inside', () => {
     // Two writers on one JSONL produce no error. Every record stays valid and the file
     // stays parseable; what you get is one conversation that reads as though two people
     // were taking turns without noticing each other.
+    // A codex session has to be the active one, or the same-tool check fires first and
+    // says "already claude" — which is also right, just not what this is about.
     await seed('c1');
-    await handTo(ctx, 'codex');
+    const run = (await sync(ctx))!.run;
+    await fs.mkdir(path.join(root, 'codex', 'sessions', '2026', '12', '04'), { recursive: true });
+    const rollout = path.join(root, 'codex', 'sessions', '2026', '12', '04', 'rollout-2026-12-04T10-00-00-cx-1.jsonl');
+    await fs.writeFile(rollout, jsonl([xMeta('cx-1', cwd), xMessage('user', 'codex did some work', 1)]));
+    await ctx.store.withRun(run.id, async (r) => {
+      const s = (await ctx.adapters.codex.find(cwd, 'cx-1'))!;
+      r.legs.push({
+        tool: 'codex',
+        sessionId: 'cx-1',
+        path: s.path,
+        startedAt: s.startedAt,
+        importedTo: 0,
+        eventStart: r.committed.events,
+      });
+    });
 
     process.env.CLAUDE_CODE_SESSION_ID = 'c1';
     try {
@@ -226,7 +252,7 @@ describe('the session baton is running inside', () => {
       // --fresh writes a new session rather than touching the live one.
       const fresh = await handTo(ctx, 'claude', { fresh: true });
       expect(fresh.mode).toBe('fresh');
-      expect(fresh.to.sessionId).not.toBe('c1');
+      expect(fresh.to!.sessionId).not.toBe('c1');
     } finally {
       delete process.env.CLAUDE_CODE_SESSION_ID;
     }
@@ -238,7 +264,7 @@ describe('the session baton is running inside', () => {
     process.env.CLAUDE_CODE_SESSION_ID = 'c1';
     try {
       const handed = await handTo(ctx, 'codex');
-      expect(handed.mode).toBe('fresh');
+      expect(handed.mode).toBe('prompt');
       expect(handed.from?.sessionId).toBe('c1');
     } finally {
       delete process.env.CLAUDE_CODE_SESSION_ID;
@@ -283,6 +309,87 @@ describe('skipping past what baton caused the tool to write', () => {
     const before = (await ctx.store.load(first.run.id))!.legs[0]!.importedTo;
     await skipPast(ctx, first.run.id, first.session);
     expect((await ctx.store.load(first.run.id))!.legs[0]!.importedTo).toBe(before);
+  });
+});
+
+describe('switching often does not multiply sessions', () => {
+  it('keeps one session per tool however many times the task changes hands', async () => {
+    // The thing to be sure of: each tool gets one session per task, so five round trips
+    // leave two sessions rather than ten. Claude's is appended to; Codex's is resumed by
+    // its own CLI with the next document as the prompt.
+    await seed('c1');
+
+    for (let i = 0; i < 5; i++) {
+      const out = await handTo(ctx, 'codex');
+      expect(out.mode).toBe('prompt');
+
+      // Codex writes the session the first time and appends to it after, which is what
+      // `codex resume <id> <doc>` does. Simulated here, since codex is the one writing.
+      const dir = path.join(root, 'codex', 'sessions', '2026', '12', '04');
+      await fs.mkdir(dir, { recursive: true });
+      const file = path.join(dir, 'rollout-only-one.jsonl');
+      const doc = out.resume.args.at(-1)!;
+      if (i === 0) {
+        await fs.writeFile(
+          file,
+          jsonl([xMeta('cx-1', cwd), xMessage('user', doc, 1), xMessage('assistant', `did ${i}`, 2)]),
+        );
+      } else {
+        await fs.appendFile(
+          file,
+          jsonl([xMessage('user', doc, 10 + i * 2), xMessage('assistant', `did ${i}`, 11 + i * 2)]),
+        );
+      }
+
+      const back = await handTo(ctx, 'claude');
+      expect(back.mode, 'claude continues the session it already had').toBe('continue');
+      expect(back.to!.sessionId).toBe('c1');
+    }
+
+    // One of each, and one run holding both.
+    const claudeFiles = await fs.readdir(claudeDir());
+    const codexFiles = await fs.readdir(path.join(root, 'codex', 'sessions', '2026', '12', '04'));
+    expect(claudeFiles.filter((f) => f.endsWith('.jsonl'))).toHaveLength(1);
+    expect(codexFiles.filter((f) => f.endsWith('.jsonl'))).toHaveLength(1);
+    const runs = await ctx.store.forCwd(cwd);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.legs.map((l) => l.tool).sort()).toEqual(['claude', 'codex']);
+  });
+
+  it('adopts the session a prompt handoff produced, by the document it opens with', async () => {
+    // baton never learns the id — codex chooses it — so the session is recognised by the
+    // document it begins with. Without this the two halves of one task become two runs,
+    // and the first run's ledger stays behind in the one you walked away from.
+    await seed('c1');
+    const handed = await handTo(ctx, 'codex');
+    const doc = handed.resume.args.at(-1)!;
+
+    const dir = path.join(root, 'codex', 'sessions', '2026', '12', '04');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'rollout-adopted.jsonl'),
+      jsonl([xMeta('cx-adopted', cwd), xMessage('user', doc, 1), xMessage('assistant', 'done', 2)]),
+    );
+
+    expect(await adoptPending(ctx, handed.run.id)).toEqual(['codex']);
+    const run = (await ctx.store.load(handed.run.id))!;
+    expect(run.legs.map((l) => l.sessionId)).toEqual(['c1', 'cx-adopted']);
+    expect(run.pending).toEqual([]);
+    // And there is still only one run: the codex work did not start a second one.
+    expect(await ctx.store.forCwd(cwd)).toHaveLength(1);
+  });
+
+  it('does not adopt a session that opens with someone else’s document', async () => {
+    await seed('c1');
+    const handed = await handTo(ctx, 'codex');
+    const dir = path.join(root, 'codex', 'sessions', '2026', '12', '04');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'rollout-other.jsonl'),
+      jsonl([xMeta('cx-other', cwd), xMessage('user', '<!-- baton:carried -->\nsome other task', 1)]),
+    );
+    expect(await adoptPending(ctx, handed.run.id)).toEqual([]);
+    expect((await ctx.store.load(handed.run.id))!.pending).toHaveLength(1);
   });
 });
 
