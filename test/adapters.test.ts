@@ -527,18 +527,28 @@ describe('writing into a Codex session', () => {
 
     expect(from).toBe(s.size);
     expect(to).toBe((await fs.stat(file)).size);
-    const lines = (await fs.readFile(file, 'utf8')).trim().split('\n');
-    // Two records per turn: the one the model reads, then the one the interface draws.
-    const item = JSON.parse(lines.at(-2)!) as {
-      ordinal: number;
-      payload: { role: string; content: { text: string }[] };
+    const added = (await fs.readFile(file, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> })
+      .filter((r) => r.ordinal > 7);
+
+    // A whole turn is appended, not a bare message: the interface groups by turn.
+    expect(added.map((r) => `${r.type}/${r.payload.type ?? ''}`)).toEqual([
+      'event_msg/task_started',
+      'response_item/message',
+      'event_msg/item_completed',
+      'event_msg/task_complete',
+    ]);
+    // Continuing the sequence from the highest ordinal already in the file, uniquely.
+    expect(added.map((r) => r.ordinal)).toEqual([8, 9, 10, 11]);
+
+    const msg = added.find((r) => r.type === 'response_item')!.payload as {
+      role: string;
+      content: { text: string }[];
     };
-    const drawn = JSON.parse(lines.at(-1)!) as { ordinal: number; type: string };
-    expect(item.ordinal).toBe(8);
-    expect(drawn.ordinal).toBe(9);
-    expect(drawn.type).toBe('event_msg');
-    expect(item.payload.role).toBe('user');
-    expect(item.payload.content[0]!.text).toContain('the plan');
+    expect(msg.role).toBe('user');
+    expect(msg.content[0]!.text).toContain('the plan');
   });
 
   it('does not read its own handoff back in', async () => {
@@ -578,6 +588,96 @@ describe('writing into a Codex session', () => {
     expect((await fs.stat(s.path)).mode & 0o7777).toBe(0o600);
   });
 
+  it('wraps each turn in the records the interface groups by', async () => {
+    // The interface renders by *turn*, not by message. Codex projects the rollout into a
+    // SQLite history, and items with no turn to belong to draw as an empty window.
+    // Measured: six items landed from baton's rollout and `thread_turns` had zero rows,
+    // so `codex resume` showed nothing while `codex exec resume` answered correctly.
+    await putCodex('real-one', [
+      {
+        type: 'session_meta',
+        ordinal: 0,
+        timestamp: '2026-12-03T10:00:00.000Z',
+        payload: { id: 'real-one', session_id: 'real-one', cwd: CWD, model_provider: 'openai' },
+      },
+      {
+        type: 'turn_context',
+        ordinal: 1,
+        timestamp: '2026-12-03T10:00:00.000Z',
+        payload: {
+          turn_id: 'old',
+          cwd: '/elsewhere',
+          model: 'gpt-6-luna',
+          sandbox_policy: { type: 'workspace-write' },
+        },
+      },
+      xMessage('user', 'hello', 2),
+    ]);
+
+    const made = await codex.create('## Carried over\nthe goal', [], { cwd: CWD });
+    const records = (await fs.readFile(made.path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
+
+    const kinds = records.map((r) => `${r.type}/${r.payload.type ?? ''}`);
+    expect(kinds).toEqual([
+      'session_meta/',
+      'event_msg/task_started',
+      'turn_context/',
+      'response_item/message',
+      'event_msg/item_completed',
+      'event_msg/task_complete',
+    ]);
+
+    // One turn id ties the boundary records and the context together.
+    const started = records.find((r) => r.payload.type === 'task_started')!.payload;
+    const done = records.find((r) => r.payload.type === 'task_complete')!.payload;
+    const context = records.find((r) => r.type === 'turn_context')!.payload;
+    expect(done.turn_id).toBe(started.turn_id);
+    expect(context.turn_id).toBe(started.turn_id);
+    expect(started.root_turn_id).toBe(started.turn_id);
+
+    // turn_context is inherited for its configuration and corrected for this directory.
+    expect(context.model).toBe('gpt-6-luna');
+    expect(context.sandbox_policy).toEqual({ type: 'workspace-write' });
+    expect(context.cwd).toBe(CWD);
+
+    // Seconds on the task boundary, milliseconds on the item — as in the real records.
+    expect(String(started.started_at)).toMatch(/^\d{10}$/);
+    const item = records.find((r) => r.payload.type === 'item_completed')!.payload;
+    expect(String(item.started_at_ms)).toMatch(/^\d{13}$/);
+  });
+
+  it('gives the tail a turn per exchange, so it reads as a conversation', async () => {
+    const made = await codex.create(
+      'doc',
+      [
+        { kind: 'user', text: 'asked', at: '2026-12-03T00:00:00Z', leg: 'l' },
+        { kind: 'agent', text: 'answered', at: '2026-12-03T00:01:00Z', leg: 'l' },
+        { kind: 'user', text: 'asked again', at: '2026-12-03T00:02:00Z', leg: 'l' },
+      ],
+      { cwd: CWD },
+    );
+    const records = (await fs.readFile(made.path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
+
+    const starts = records.filter((r) => r.payload.type === 'task_started');
+    const ends = records.filter((r) => r.payload.type === 'task_complete');
+    // The handoff, then the exchange, then the trailing question.
+    expect(starts).toHaveLength(3);
+    expect(ends).toHaveLength(3);
+    expect(new Set(starts.map((r) => r.payload.turn_id)).size).toBe(3);
+    // The turn that had a reply records it; the ones that did not say so.
+    expect(ends.map((r) => r.payload.last_agent_message)).toEqual(['', 'answered', '']);
+    // Ordinals stay unique and ordered across every record of every turn.
+    const ordinals = records.map((r) => r.ordinal);
+    expect(ordinals).toEqual([...ordinals].sort((a, b) => a - b));
+    expect(new Set(ordinals).size).toBe(ordinals.length);
+  });
+
   it('writes the event the interface draws as well as the one the model reads', async () => {
     // A Codex rollout carries each turn twice: `response_item` goes back to the API and
     // `event_msg / item_completed` is what the TUI replays to put the conversation on
@@ -599,7 +699,7 @@ describe('writing into a Codex session', () => {
       .map((l) => JSON.parse(l) as { type: string; ordinal: number; payload: Record<string, unknown> });
 
     const items = records.filter((r) => r.type === 'response_item');
-    const drawn = records.filter((r) => r.type === 'event_msg');
+    const drawn = records.filter((r) => r.payload.type === 'item_completed');
     expect(items).toHaveLength(3);
     expect(drawn).toHaveLength(3);
 

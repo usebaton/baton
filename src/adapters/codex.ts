@@ -219,12 +219,17 @@ export class CodexAdapter implements Adapter {
 
   async append(session: Session, doc: string, ctx: WriteContext): Promise<{ from: number; to: number }> {
     const last = await lastOrdinal(session.path);
-    const line = messagePair(marked(doc), last + 1, session.sessionId)
+    const turnContext = await this.inheritedTurnContext();
+    const line = turnRecords(
+      session.sessionId,
+      last + 1,
+      [{ text: marked(doc), role: 'user' }],
+      turnContext ? { ...turnContext, cwd: ctx.cwd } : null,
+    )
       .map((r) => `${JSON.stringify(r)}\n`)
       .join('');
     const st = await fs.stat(session.path);
     await appendPrivate(session.path, line);
-    void ctx;
     return { from: st.size, to: st.size + Buffer.byteLength(line, 'utf8') };
   }
 
@@ -268,6 +273,30 @@ export class CodexAdapter implements Adapter {
     return { model_provider: 'openai', originator: 'codex-tui', source: 'cli', thread_source: 'user' };
   }
 
+  /**
+   * A `turn_context` from the newest rollout Codex wrote, for its configuration half.
+   *
+   * Nineteen fields of model, sandbox policy, permission profile, approval rules and
+   * collaboration settings. Synthesizing those is guesswork that goes stale; copying the
+   * last real one means a resumed session is configured the way the user's Codex is.
+   */
+  private async inheritedTurnContext(): Promise<Record<string, unknown> | null> {
+    for (const file of await this.rollouts()) {
+      let found: Record<string, unknown> | null = null;
+      await eachLine(file, 0, (line) => {
+        if (found) return;
+        try {
+          const l = JSON.parse(line) as Line;
+          if (l.type === 'turn_context' && l.payload) found = l.payload as Record<string, unknown>;
+        } catch {
+          /* keep looking */
+        }
+      }).catch(() => 0);
+      if (found) return found;
+    }
+    return null;
+  }
+
   async create(doc: string, tail: readonly Event[], ctx: WriteContext): Promise<Session> {
     const now = new Date();
     const sessionId = randomUUID();
@@ -297,15 +326,24 @@ export class CodexAdapter implements Adapter {
         },
       })}\n`,
     ];
-    let ordinal = 1;
-    const push = (text: string, role: 'user' | 'assistant' = 'user') => {
-      for (const r of messagePair(text, ordinal, sessionId, role)) lines.push(`${JSON.stringify(r)}\n`);
-      ordinal += 2;
-    };
-    push(marked(doc));
+    // One turn for the handoff, then a turn per exchange of the tail. The interface
+    // groups by turn, so this is also how it reads on screen.
+    const turnContext = await this.inheritedTurnContext();
+    const withCwd = turnContext ? { ...turnContext, cwd: ctx.cwd } : null;
+    const turns: { text: string; role: 'user' | 'assistant' }[][] = [[{ text: marked(doc), role: 'user' }]];
     for (const e of tail) {
-      if (e.kind === 'user') push(e.text);
-      else if (e.kind === 'agent') push(e.text, 'assistant');
+      if (e.kind === 'user') turns.push([{ text: e.text, role: 'user' }]);
+      else if (e.kind === 'agent') {
+        const open = turns.at(-1);
+        if (open && !open.some((m) => m.role === 'assistant')) open.push({ text: e.text, role: 'assistant' });
+        else turns.push([{ text: e.text, role: 'assistant' }]);
+      }
+    }
+    let ordinal = 1;
+    for (const messages of turns) {
+      const recs = turnRecords(sessionId, ordinal, messages, withCwd);
+      ordinal += recs.length;
+      for (const r of recs) lines.push(`${JSON.stringify(r)}\n`);
     }
 
     await atomicWrite(file, lines.join(''), FILE_MODE);
@@ -331,6 +369,69 @@ export class CodexAdapter implements Adapter {
 }
 
 /**
+ * One turn, in all the records Codex writes for one.
+ *
+ * The interface renders the conversation grouped by *turn*, not by message. Codex builds
+ * `thread_items` and `thread_turns` in its SQLite history by projecting the rollout, and
+ * a session whose items have no turn to belong to draws as an empty window — which is
+ * exactly what happened. Verified in the projection: six items landed from baton's
+ * rollout and `thread_turns` had zero rows.
+ *
+ * So a turn is `task_started`, the turn's configuration, the messages, and
+ * `task_complete`. Note the units differ between them on purpose, because they do in the
+ * real records: task timestamps are seconds, item timestamps are milliseconds.
+ */
+function turnRecords(
+  sessionId: string,
+  startOrdinal: number,
+  messages: { text: string; role: 'user' | 'assistant' }[],
+  turnContext: Record<string, unknown> | null,
+): unknown[] {
+  const turnId = randomUUID();
+  const at = new Date();
+  const iso = at.toISOString();
+  const secs = Math.floor(at.getTime() / 1000);
+  const out: unknown[] = [];
+  let ordinal = startOrdinal;
+  const add = (r: Record<string, unknown>) => {
+    out.push({ ...r, ordinal: ordinal++ });
+  };
+
+  add({
+    type: 'event_msg',
+    timestamp: iso,
+    payload: {
+      type: 'task_started',
+      turn_attribution: { turn_id: turnId, turn_trigger: 'user' },
+      turn_id: turnId,
+      root_turn_id: turnId,
+      started_at: secs,
+      collaboration_mode_kind: 'default',
+    },
+  });
+  if (turnContext) {
+    add({ type: 'turn_context', timestamp: iso, payload: { ...turnContext, turn_id: turnId, root_turn_id: turnId } });
+  }
+  for (const m of messages) {
+    for (const r of messagePair(m.text, 0, sessionId, m.role)) add(r as Record<string, unknown>);
+  }
+  add({
+    type: 'event_msg',
+    timestamp: iso,
+    payload: {
+      type: 'task_complete',
+      turn_id: turnId,
+      root_turn_id: turnId,
+      last_agent_message: messages.findLast((m) => m.role === 'assistant')?.text ?? '',
+      started_at: secs,
+      completed_at: secs,
+      duration_ms: 0,
+    },
+  });
+  return out;
+}
+
+/**
  * The pair of records a message needs: one the model reads, one the interface draws.
  *
  * A Codex rollout carries each turn twice. `response_item` is what goes back to the API,
@@ -349,7 +450,6 @@ function messagePair(text: string, ordinal: number, sessionId: string, role: 'us
     messageLine(text, ordinal, role),
     {
       type: 'event_msg',
-      ordinal: ordinal + 1,
       timestamp: at,
       payload: {
         type: 'item_completed',

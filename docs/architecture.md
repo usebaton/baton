@@ -213,6 +213,32 @@ Each of these is in the adapters and each was wrong in the obvious version:
   `logicalParentUuid` pointing back). An appended record chains from the last record that
   has a uuid, which is correct on both sides of a boundary. A broken chain is read only up
   to the break, so most of a handoff silently disappears.
+- **Codex's interface does not read the rollout.** It renders from a SQLite history at
+  `~/.codex/thread_history_1.sqlite`, which Codex *projects* from the rollout — the
+  `thread_history_projection_state` table tracks a byte offset per thread. So a
+  synthesized rollout does reach the screen, but only through that projection, and only
+  if it produces rows the renderer uses. Two measurements, in order:
+
+  1. With `response_item` records alone, `thread_items` got 0 rows: the projector builds
+     items from `event_msg / item_completed`, not from the API-facing records. Every turn
+     in a real rollout is written **twice** — `response_item` for the model,
+     `event_msg / item_completed` for the view.
+  2. With both, `thread_items` got 6 rows and `thread_turns` got **0** — and the window
+     was still empty. The renderer groups by turn, and a turn comes from the
+     `event_msg / task_started` … `event_msg / task_complete` pair. With those added,
+     `thread_turns` went to 4 rows with `status: completed`.
+
+  Reading does the opposite and skips `event_msg`, because taking both counts every turn
+  twice. One is the content; the other is a view of it.
+
+- **`session_meta` and `turn_context` are inherited, not synthesized.** Sixteen and
+  nineteen fields of provider, account, model, sandbox policy and approval rules. An
+  absent `model_provider` makes Codex load the session and then refuse the first turn
+  with `Model provider unavailable — this chat uses model provider ""`. Hardcoding
+  `"openai"` fixes that one field and leaves the rest wrong; copying the newest rollout
+  Codex wrote itself is right by construction, and skipping baton's own rollouts as
+  sources stops a first mistake propagating forward.
+
 - **Codex rollouts carry a monotonic `ordinal`.** An appended record continues it;
   restarting at 0 leaves two records claiming one position.
 
@@ -223,3 +249,10 @@ from that tool's real session files — not from its documentation. The read sid
 answer, for that format: what is a subagent, what is injected context, what is the tool's
 own instruction channel, what is a duplicate of something already read, and where does
 the tool record the working directory. Getting any of those wrong is silent.
+
+The write side has one more question, and it is the one that cost the most here: **does
+the tool's interface read the file you are writing?** Claude Code's does — appending to
+its JSONL is enough. Codex's does not; it renders from a SQLite projection of the
+rollout, so a file that satisfies the model can still draw an empty window. Verify both
+halves separately, and verify the drawing half through the interactive command rather
+than the print/exec one, because the print path never draws anything and will pass.
