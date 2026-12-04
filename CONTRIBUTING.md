@@ -2,7 +2,7 @@
 
 ```sh
 npm install
-npm test          # 314 tests, coverage gate at 94% statements
+npm test          # 318 tests, coverage gate at 94% statements
 npm run lint
 npm run build
 ```

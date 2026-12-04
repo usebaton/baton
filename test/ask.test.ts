@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Adapter, Session } from '../src/adapters/types.js';
+import { isCarried } from '../src/adapters/types.js';
 import { interrogate } from '../src/handoff/interrogate.js';
-import { Answer, HANDOFF_PROMPT, isEmpty, parseAnswer, toEntries } from '../src/ledger/ask.js';
+import { Answer, HANDOFF_PROMPT, isEmpty, isHandoffAnswer, parseAnswer, toEntries } from '../src/ledger/ask.js';
 import { live } from '../src/model/ledger.js';
 
 const full = {
@@ -84,6 +85,39 @@ describe('parsing the handoff answer', () => {
     expect(parseAnswer('')).toBeNull();
     expect(parseAnswer('[1,2,3]')).toBeNull();
     expect(isEmpty(Answer.parse({}))).toBe(true);
+  });
+
+  it('carries the sentinel, because the tool records it as a turn you typed', () => {
+    // Without it baton's own questionnaire comes back as "what you said". Measured: it
+    // became a run's title — "You are handing this task to a different coding agent…" —
+    // and the conversation tail showed baton interviewing itself.
+    expect(HANDOFF_PROMPT.split('\n')[0]).toBe('<!-- baton:carried -->');
+    expect(isCarried(HANDOFF_PROMPT)).toBe(true);
+    // And the questionnaire itself is still intact underneath it.
+    expect(HANDOFF_PROMPT).toContain('"tried"');
+    expect(HANDOFF_PROMPT).toContain('most important');
+  });
+
+  it('is recognised by its text too, for the ones written before the sentinel existed', () => {
+    // A byte offset covers the session it ran on at that moment. It cannot cover a
+    // re-import: delete the run, name the session again, and the offset starts at zero
+    // with every past questionnaire still in the file.
+    const old = HANDOFF_PROMPT.split('\n').slice(2).join('\n');
+    expect(old.startsWith('<!-- baton')).toBe(false);
+    expect(isCarried(old), 'an unmarked questionnaire is still baton’s own writing').toBe(true);
+    // And an ordinary turn is not.
+    expect(isCarried('You are handing me a different problem')).toBe(false);
+    expect(isCarried('fix the lock')).toBe(false);
+  });
+
+  it('recognises the answer by shape, since baton did not write it and cannot mark it', () => {
+    expect(isHandoffAnswer(JSON.stringify(full))).toBe(true);
+    expect(isHandoffAnswer(`here you go\n${JSON.stringify(full)}`)).toBe(true);
+    // One field is not enough: a turn that happens to contain JSON is not an answer.
+    expect(isHandoffAnswer(JSON.stringify({ goal: 'just this' }))).toBe(false);
+    expect(isHandoffAnswer(JSON.stringify({ name: 'pkg', version: '1.0.0' }))).toBe(false);
+    expect(isHandoffAnswer('no json here at all')).toBe(false);
+    expect(isHandoffAnswer(`{"goal":"x"} ${'y'.repeat(30_000)}`)).toBe(false);
   });
 
   it('asks for the dead ends first, and says they matter most', () => {

@@ -108,6 +108,24 @@ export interface Adapter {
  */
 export const MARK = '<!-- baton:carried -->';
 
+/**
+ * The opening of the questionnaire baton sends into the session it is leaving.
+ *
+ * Kept here, next to the sentinel, because this file owns the answer to "does this text
+ * look like something baton wrote". `ledger/ask.ts` builds the prompt from it.
+ */
+export const ASKED = 'You are handing this task to a different coding agent';
+
+/**
+ * Whether a turn is baton's own writing rather than something a person typed.
+ *
+ * Two tests, and the second is not redundant. The sentinel covers everything baton
+ * writes from now on; the text match covers the questionnaires already sitting in
+ * session files from before there was a sentinel, which otherwise stay there forever —
+ * one of them became a run's title, reading "You are handing this task to a different
+ * coding agent…".
+ */
 export function isCarried(text: string): boolean {
-  return text.trimStart().startsWith(MARK);
+  const t = text.trimStart();
+  return t.startsWith(MARK) || t.startsWith(ASKED);
 }

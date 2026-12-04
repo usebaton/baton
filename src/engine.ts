@@ -4,6 +4,7 @@ import { isLive, liveSession } from './adapters/live.js';
 import type { Adapter, Session } from './adapters/types.js';
 import { collectChecks } from './handoff/checks.js';
 import { type Git, gitInfo } from './handoff/git.js';
+import { isHandoffAnswer } from './ledger/ask.js';
 import { derive, editedFiles, latestCompaction } from './ledger/derive.js';
 import { DOC_MAX, TAIL_TURNS, renderDoc, renderTranscript } from './ledger/render.js';
 import type { Event, Raw, Tool } from './model/event.js';
@@ -134,6 +135,11 @@ export async function sync(ctx: Context, want?: { tool?: Tool; session?: string 
         await ctx.store.appendEvents(r, legId(found), batch.splice(0));
       };
       const { offset, dropped: lost } = await adapter.read(found, target.leg?.importedTo ?? 0, async (raw) => {
+        // The answer to baton's own questionnaire, which arrives as a turn of the agent's
+        // and cannot carry a sentinel because baton did not write it. A byte offset
+        // covers it once; a re-import starts at zero and would take every past answer in
+        // as conversation. Recognising it by shape is the only thing that holds.
+        if (raw.kind === 'agent' && isHandoffAnswer(raw.text)) return;
         const { out: clean } = redactor.event(raw);
         batch.push(clean);
         added++;

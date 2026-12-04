@@ -327,6 +327,34 @@ describe('prune and doctor', () => {
   });
 });
 
+describe('baton’s own writing never comes back as yours', () => {
+  it('keeps the questionnaire and its answer out of the run', async () => {
+    // Every one of these had happened: the questionnaire became the run's title, the
+    // conversation tail showed baton interviewing itself, and the JSON answer was
+    // imported as a turn of the agent's.
+    await seed('c1', 4);
+    const dir = path.join(root, 'claude', 'projects', encodeCwd(cwd));
+    const { HANDOFF_PROMPT } = await import('../src/ledger/ask.js');
+    await fs.appendFile(
+      path.join(dir, 'c1.jsonl'),
+      jsonl([
+        cUser(HANDOFF_PROMPT, { cwd, sessionId: 'c1', uuid: 'q1' }),
+        cAssistant('{"tried":["the heartbeat"],"goal":"make the lock safe"}', { cwd, sessionId: 'c1', uuid: 'a1' }),
+        // An unmarked one, as written before the sentinel existed.
+        cUser(HANDOFF_PROMPT.split('\n').slice(2).join('\n'), { cwd, sessionId: 'c1', uuid: 'q2' }),
+      ]),
+    );
+
+    const shown = await run('show');
+    expect(shown).toContain('task c1');
+    expect(shown).not.toContain('handing this task');
+
+    const log = await run('log', '-n', '60');
+    expect(log).not.toContain('handing this task');
+    expect(log).not.toContain('"tried"');
+  });
+});
+
 describe('claude and codex', () => {
   it('--no-launch writes the handoff and names the command instead of opening it', async () => {
     await seed('c1');

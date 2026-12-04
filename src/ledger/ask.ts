@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ASKED, MARK } from '../adapters/types.js';
 import type { Tool } from '../model/event.js';
 import { type LedgerEntry, newEntryId } from '../model/ledger.js';
 
@@ -16,7 +17,20 @@ import { type LedgerEntry, newEntryId } from '../model/ledger.js';
  * prose when asked for JSON is handled by the parser rather than by retrying.
  */
 export const HANDOFF_PROMPT = [
-  'You are handing this task to a different coding agent that cannot see this conversation.',
+  // The sentinel, for the same reason the carried document carries one: this text is
+  // sent *into* the outgoing session, and the tool records it as a turn you typed.
+  // Without it baton's own questionnaire comes back as "what you said" — it became a
+  // run's title ("You are handing this task to a different coding agent…") and the
+  // conversation tail showed baton interviewing itself.
+  //
+  // `skipPast` advances a byte offset past the question and its answer, which covers
+  // the session it ran on at that moment. It cannot cover a re-import: delete the run,
+  // name the session again, and the offset starts at zero with every past
+  // questionnaire still in the file. The sentinel is content-based, so it holds
+  // however often the file is read.
+  MARK,
+  '',
+  `${ASKED} that cannot see this conversation.`,
   'Reply with ONE JSON object and nothing else. Use these keys, all optional, all plain strings or arrays of strings:',
   '',
   '  "tried":      approaches you tried that did NOT work, each as "what you tried — why it failed".',
@@ -32,6 +46,32 @@ export const HANDOFF_PROMPT = [
   'Leave out any key you have nothing real to say about. Do not invent content to fill a key.',
   'Do not describe this conversation; describe the task.',
 ].join('\n');
+
+/**
+ * Whether a turn is an answer to baton's own questionnaire.
+ *
+ * Recognised by shape, because baton did not write it and so cannot mark it. Requires a
+ * parse *and* two of the keys only this questionnaire asks for, so a turn that happens to
+ * contain JSON is not mistaken for one — an agent pasting a package.json has `name` and
+ * `version`, never `tried` and `acceptance` together.
+ */
+export function isHandoffAnswer(text: string): boolean {
+  const t = text.trim();
+  if (!t.includes('{') || t.length > 20_000) return false;
+  const answer = parseAnswer(t);
+  if (!answer) return false;
+  const asked = [
+    answer.tried.length > 0,
+    answer.decisions.length > 0,
+    answer.constraints.length > 0,
+    answer.traps.length > 0,
+    answer.assumptions.length > 0,
+    !!answer.goal,
+    !!answer.acceptance,
+    !!answer.next,
+  ].filter(Boolean).length;
+  return asked >= 2;
+}
 
 /** A field length past which the answer is clipped rather than rejected. */
 const FIELD_MAX = 1600;
