@@ -46,8 +46,14 @@ beforeEach(async () => {
   const e = process.stderr.write.bind(process.stderr);
   printed = [];
   errors = [];
-  process.stdout.write = ((s: string) => (printed.push(String(s)), true)) as typeof process.stdout.write;
-  process.stderr.write = ((s: string) => (errors.push(String(s)), true)) as typeof process.stderr.write;
+  process.stdout.write = ((s: string) => {
+    printed.push(String(s));
+    return true;
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((s: string) => {
+    errors.push(String(s));
+    return true;
+  }) as typeof process.stderr.write;
   restore = () => {
     process.stdout.write = o;
     process.stderr.write = e;
@@ -119,6 +125,15 @@ describe('ls / status / st', () => {
     expect(await run('status')).toBe(a);
     expect(await run('st')).toBe(a);
   });
+
+  it('--all lifts the cap on sessions baton has never seen', async () => {
+    for (let i = 0; i < 7; i++) await seed(`s${i}`);
+    const capped = await run('ls');
+    const all = await run('ls', '--all');
+    expect(capped.split('\n').filter((l) => /\bs\d-/.test(l) || /\bs\d\b/.test(l))).toHaveLength(5);
+    expect(all.split('\n').filter((l) => /\bs\d-/.test(l) || /\bs\d\b/.test(l))).toHaveLength(7);
+    expect(all.length).toBeGreaterThan(capped.length);
+  });
 });
 
 describe('note', () => {
@@ -188,8 +203,10 @@ describe('show', () => {
     await seed('c1');
     await run('show');
     const err = await run('show', 'zzzz').catch((e: Error) => e.message);
-    expect(err).toContain('runs:');
-    expect(err).toContain('sessions: c1');
+    expect(err).toContain('tasks:');
+    // Whole ids, one per line — this message is shown exactly when what was typed did
+    // not match, so it is read to be copied from.
+    expect(err).toMatch(/sessions, newest first:\n {2}claude {2}c1$/m);
   });
 
   it('prints the chain with a full id and the command that resumes it', async () => {
@@ -267,7 +284,7 @@ describe('forget', () => {
     await seed('c1');
     await run('codex', '--no-ask', '--no-launch');
     const dry = await run('forget');
-    expect(dry).toContain('Would delete run');
+    expect(dry).toContain('Would delete task');
     expect(await run('show')).toContain('task c1');
   });
 
@@ -294,7 +311,7 @@ describe('forget', () => {
   it('takes an id positionally', async () => {
     await seed('c1');
     await run('show');
-    expect(await run('forget', 'c1')).toContain('Would delete run');
+    expect(await run('forget', 'c1')).toContain('Would delete task');
   });
 });
 

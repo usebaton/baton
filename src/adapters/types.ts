@@ -171,3 +171,29 @@ export function isCarried(text: string): boolean {
   const t = text.trimStart();
   return t.startsWith(MARK) || t.startsWith(ASKED);
 }
+
+/**
+ * Openings that belong to a handoff tool rather than to a person — baton's own, and
+ * other tools' too.
+ *
+ * Used where text is about to be presented as though you wrote it. A run's title is the
+ * case that matters: it is decided once and then persisted, so a title taken from a
+ * handoff document stays wrong after the rule that produced it is fixed. Three of five
+ * runs in a real listing were titled this way — two from baton's own questionnaire and
+ * one from the tool baton replaced.
+ */
+const FOREIGN = [
+  MARK,
+  ASKED,
+  '[wormhole handoff]',
+  '# Carried over by baton',
+  '# AGENTS.md instructions',
+  '<INSTRUCTIONS>',
+  '<environment_context>',
+  '<system-reminder>',
+];
+
+export function isHandoffText(text: string): boolean {
+  const t = text.trimStart();
+  return FOREIGN.some((f) => t.startsWith(f));
+}

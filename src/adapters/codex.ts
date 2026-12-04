@@ -6,7 +6,7 @@ import { eachLine, sizeOf, tailLines } from '../store/paths.js';
 import { Ambiguous, onPath, summarise } from './claude.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
-import { type Adapter, type ReadResult, type Session, isCarried } from './types.js';
+import { type Adapter, type ReadResult, type Session, isCarried, isHandoffText } from './types.js';
 
 /**
  * Codex keeps one rollout per session at
@@ -306,7 +306,7 @@ async function latestTurn(file: string): Promise<string | undefined> {
       const p = l.payload;
       if (p?.type !== 'message' || p.role !== 'user') continue;
       const text = stripInjected(textOf(p.content));
-      if (text && !isCarried(text)) return summarise(text);
+      if (text && !isHandoffText(text)) return summarise(text);
     }
     if ((await sizeOf(file)) <= budget) break;
   }

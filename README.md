@@ -61,26 +61,31 @@ baton claude   # hand it back
 
 ```console
 $ baton
-3 sessions in /Users/me/project
+3 sessions in /Users/me/project · 1 task, newest first
 
-run 6f94c0b  make the lock safe against a suspended holder
-  * claude a1ddb644  151.8M  2m ago    you started this one
-    codex  01a216d2    154K  2d ago    written by baton from claude
+task 6f94c0b  make the lock safe against a suspended holder
+  → 1  claude  a1ddb644-3c7e-4f21-9d08-5b2a71ee0c43  2m ago   151.8M  you started it
+    2  codex   01a216d2-9f26-4208-b05e-019f97b478bc  2d ago     154K  written by baton
 
-not part of any run yet
-    claude 3b651fb6   48.3M  4h ago    "now check the CSV export handles an empty range"
+not part of any task yet
+       claude  3b651fb6-0a44-4d19-b8e1-77cf0d5e2b90  4h ago    48.3M  "now check the CSV export handles an empty range"
 
-* is the session a bare command acts on.
-Sessions under one run are one task — handing over moves between them, never starting a third.
+→ is the session a bare command acts on, and the one you are typing in.
+1 2 3 … is the order one task moved between tools. Handing over moves along the chain, never starting a third.
 
 Next:
-  baton codex           carry the * task into codex and open it there
-  baton -s <id> codex   carry one of the other sessions instead
-  baton show            what baton knows about the * task
+  baton codex                   carry the → task into codex and open it there
+  baton -s <session id> codex   carry one of the other sessions instead — paste any id above
+  baton show                    the → task in full: what it is, what was decided, what did not work
 ```
 
-Several terminals in one repo is normal, so sessions are tracked individually and grouped
-by the task they belong to. `-s <id>` acts on one that isn't the `*`.
+The numbers are the order the task moved between tools, so which Codex session is carrying
+the same work as which Claude session is something you read rather than work out. Session ids
+are printed in full because that is what `-s` and the tools' own `--resume` take — paste one
+to act on a session that isn't the `→`.
+
+Several terminals in one repo is normal, so sessions are tracked individually and grouped by
+the task they belong to, never folded together by directory.
 
 ## Commands
 

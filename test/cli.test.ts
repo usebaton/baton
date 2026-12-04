@@ -161,11 +161,11 @@ describe('the commands, run for real', () => {
     expect(text).toContain('1 session in');
     expect(text).toContain('claude');
     expect(text).toContain('c1');
-    expect(text).toContain('not part of any run yet');
+    expect(text).toContain('not part of any task yet');
     // Commands as a column, ready to paste, one clause of why each.
     expect(text).toContain('Next:');
-    expect(text).toMatch(/baton codex\s+carry the \* task into codex and open it there/);
-    expect(text).toMatch(/baton -s <id> codex\s+carry one of the other sessions instead/);
+    expect(text).toMatch(/baton codex\s+carry the . task into codex and open it there/);
+    expect(text).toMatch(/baton -s <session id> codex\s+carry one of the other sessions instead/);
   });
 
   it('answers to status and st, which is what people type', async () => {
@@ -184,14 +184,16 @@ describe('the commands, run for real', () => {
     await run('-s', 'taskB', 'codex', '--no-ask', '--no-launch');
 
     const text = await run('status');
-    const headings = text.split('\n').filter((l) => l.startsWith('run ')).length;
-    expect(headings, 'one heading per run').toBe(2);
+    const headings = text.split('\n').filter((l) => l.startsWith('task ')).length;
+    expect(headings, 'one heading per task').toBe(2);
 
-    const blocks = text.split(/^run /m).slice(1);
+    const blocks = text.split(/^task /m).slice(1);
     expect(blocks).toHaveLength(2);
     for (const block of blocks) {
       expect(block).toContain('claude');
-      expect(block).toContain('you started this one');
+      expect(block).toContain('you started it');
+      // Numbered, because two hex strings under one heading do not say which came first.
+      expect(block, 'the chain is numbered').toMatch(/^ +\S? ?1 +claude/m);
     }
   });
 
@@ -201,9 +203,9 @@ describe('the commands, run for real', () => {
     await seed('never-seen');
 
     const text = await run('status');
-    expect(text).toContain('not part of any run yet');
-    const loose = text.slice(text.indexOf('not part of any run yet'));
-    expect(loose).toContain('never-se');
+    expect(text).toContain('not part of any task yet');
+    const loose = text.slice(text.indexOf('not part of any task yet'));
+    expect(loose).toContain('never-seen');
     expect(loose).not.toContain('tracked');
   });
 
@@ -214,13 +216,35 @@ describe('the commands, run for real', () => {
     // somewhere or people end up in an empty session wondering where their work went.
     await seed('c1');
     const text = await run('show');
-    expect(text).toContain('you started this one');
+    expect(text).toContain('you started it');
     expect(text).toContain('claude --resume c1');
   });
 
-  it('points at show as the place the full ids are', async () => {
-    await seed('c1');
-    expect(await run('status')).toMatch(/baton show\s+the .* task, with full ids and how to resume each one/);
+  it('caps the sessions it has never seen, and shows them all on request', async () => {
+    // Every session in the directory baton has not been asked about lands here, and on
+    // a machine you work on that is most of them: eight pushed every task off a real
+    // screen, which is what made the listing unreadable.
+    for (let i = 0; i < 8; i++) await seed(`loose-${i}`);
+    const text = await run('status');
+    const listed = text.split('\n').filter((l) => l.includes('loose-'));
+    expect(listed).toHaveLength(5);
+    expect(text).toMatch(/…and 3 older\. Show every one: +baton ls --all/);
+
+    const all = await run('status', '--all');
+    expect(all.split('\n').filter((l) => l.includes('loose-'))).toHaveLength(8);
+    expect(all).not.toContain('older. Show every one');
+  });
+
+  it('prints the whole session id, because that is what the command below it takes', async () => {
+    // Eight characters was wrong in the one way that only shows up when you use the
+    // output: the listing said to run `baton -s <id> …`, and eight characters is not
+    // what you had to paste. A prefix does resolve — but a listing that prints one
+    // thing and means another is fixed by printing the whole thing.
+    const id = 'c1e7a4f0-1111-4222-8333-444455556666';
+    await seed(id);
+    const text = await run('status');
+    expect(text).toContain(id);
+    expect(text).toContain('paste any id above');
   });
 
   it('shows the ledger it derived without being asked anything', async () => {
@@ -235,7 +259,7 @@ describe('the commands, run for real', () => {
 
   it('takes a note, and supersedes it when told the same thing again', async () => {
     await seed();
-    expect(await run('note', 'do not touch production')).toContain('Noted on run');
+    expect(await run('note', 'do not touch production')).toContain('Noted on task');
     expect(await run('show')).toContain('do not touch production');
 
     await run('note', 'lock outside the run dir', '--kind', 'decision', '--why', 'else taking one creates a run');
@@ -288,13 +312,13 @@ describe('the commands, run for real', () => {
     await seed();
     await run('codex', '--no-ask', '--no-launch');
     const dry = await run('forget');
-    expect(dry).toContain('Would delete run');
+    expect(dry).toContain('Would delete task');
     expect(dry).toContain('--yes');
     expect(await run('show')).toContain('make the lock safe');
 
-    expect(await run('forget', '--yes')).toContain('Forgot run');
+    expect(await run('forget', '--yes')).toContain('Forgot task');
     const after = await run();
-    expect(after).toContain('not part of any run yet');
+    expect(after).toContain('not part of any task yet');
   });
 
   it('reports a clean store, and repairs a loose mode when asked', async () => {

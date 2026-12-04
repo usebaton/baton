@@ -12,6 +12,7 @@ import {
   handTo,
   isLive,
   liveSession,
+  nameSessions,
   outgoing,
   recent,
   runNamed,
@@ -24,7 +25,7 @@ import { interrogate } from './handoff/interrogate.js';
 import { toEntries } from './ledger/ask.js';
 import type { Event, Tool } from './model/event.js';
 import { type LedgerEntry, LedgerKind, byKind, live, newEntryId } from './model/ledger.js';
-import { shortId } from './model/run.js';
+import { type Run, shortId } from './model/run.js';
 import { read as readReceipt } from './redact/receipt.js';
 
 const out = (s = '') => process.stdout.write(`${s}\n`);
@@ -113,14 +114,47 @@ function size(bytes: number): string {
  * session is carrying the same task as which Claude session — is the thing you have to
  * work out yourself.
  */
-function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, string> = new Map()): void {
+/**
+ * Loose sessions listed before the rest are summarised.
+ *
+ * Every Codex and Claude session in the directory that baton has not been asked about
+ * shows up here, and on a machine you actually work on that is most of them. Five is
+ * about what fits above the runs on one screen.
+ */
+const LOOSE_SHOWN = 5;
+
+/**
+ * The latest turn of this task's most recently touched session.
+ *
+ * `show` needs the same title fallback the listing has: without it the two views
+ * disagreed about the same task, one printing its latest turn and the other calling it
+ * untitled — which is the sort of difference that makes you doubt the tool rather than
+ * the title.
+ */
+async function previewOf(ctx: Context, run: Run): Promise<string | undefined> {
+  const found = await Promise.all(
+    run.legs.map((leg) => ctx.adapters[leg.tool].find(ctx.cwd, leg.sessionId).catch(() => null)),
+  );
+  return found
+    .filter((s): s is NonNullable<typeof s> => s !== null)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .map((s) => s.preview)
+    .find(Boolean);
+}
+
+function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, string> = new Map(), all = false): void {
   if (rows.length === 0) {
     out(`No Claude Code or Codex sessions for ${cwd}.`);
     out('');
     out(`Start one, then come back: ${bold('claude')} or ${bold('codex')}.`);
     return;
   }
-  out(`${rows.length} session${rows.length === 1 ? '' : 's'} in ${cwd}`);
+  const taskCount = new Set(rows.filter((r) => r.run).map((r) => r.run!.id)).size;
+  out(
+    `${rows.length} session${rows.length === 1 ? '' : 's'} in ${cwd}${
+      taskCount > 0 ? ` · ${taskCount} task${taskCount === 1 ? '' : 's'}, newest first` : ''
+    }`,
+  );
 
   const tracked = new Map<string, Row[]>();
   const loose: Row[] = [];
@@ -133,13 +167,30 @@ function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, stri
   }
 
   const here = liveSession();
-  const line = (row: Row, note = '') => {
+  /**
+   * One session, with its id in full.
+   *
+   * The id used to be cut to eight characters, which was wrong in a way that only shows
+   * up when you try to use the output: the listing told you to run `baton -s <id> …`,
+   * and eight characters is not what you had to paste. baton does resolve a unique
+   * prefix, so it worked — but a listing that prints one thing and means another is
+   * answered by printing the whole thing, not by explaining the rule.
+   *
+   * `step` is what the eight characters were really being asked to convey. Two hex
+   * strings under one heading do not say which came first; `1` and `2` do, and that is
+   * the question the grouping exists to answer — which Codex session is carrying the
+   * same task as which Claude session, and in which direction.
+   */
+  const line = (row: Row, note = '', step?: number) => {
     const { session: s } = row;
-    const mark = row.active ? bold('*') : ' ';
-    // Marking the session you are in is not decoration: it is the one baton will refuse
-    // to append to, and knowing that before you type the command saves the refusal.
-    const you = isLive(s, here) ? bold('  ← you are in this one') : '';
-    return `  ${mark} ${s.tool.padEnd(6)} ${s.sessionId.slice(0, 8).padEnd(9)} ${size(s.size).padStart(6)}  ${ago(s.updatedAt).padEnd(9)} ${note}${you}`.trimEnd();
+    // The marker is on the left, where the eye lands, because its job is to be found
+    // rather than read: it is the session a bare command acts on.
+    const mark = row.active ? bold('→') : ' ';
+    const n = step === undefined ? ' ' : String(step);
+    // Being told which session you are sitting in only earns a column when it is not
+    // the one the marker already points at — which is almost always is.
+    const you = !row.active && isLive(s, here) ? dim('  (you are typing in this one)') : '';
+    return `  ${mark} ${n}  ${s.tool.padEnd(6)}  ${s.sessionId.padEnd(36)}  ${ago(s.updatedAt).padEnd(8)} ${size(s.size).padStart(6)}  ${note}${you}`.trimEnd();
   };
 
   // Runs in the order they were last worked on, so the one you are in is at the top.
@@ -147,38 +198,58 @@ function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, stri
   for (const group of groups) {
     const run = group[0]!.run!;
     out('');
-    out(`${bold(`run ${shortId(run.id)}`)}  ${titles.get(run.id) ?? run.title}`);
+    // `titles` holds nothing for a run whose stored title is a handoff document, which
+    // is how three of five runs in a real listing were named. The newest session's own
+    // last turn is the better answer: it is what the task is *now*, and it cannot be
+    // baton's writing because the preview skips carried turns.
+    const named = titles.get(run.id) ?? group.map((r) => r.session.preview).find(Boolean);
+    out(`${bold(`task ${shortId(run.id)}`)}  ${named ?? dim('(untitled — name it with `baton note -k goal "…"`)')}`);
     // Leg order, not file order: the chain reads top to bottom as it happened.
     const ordered = run.legs
       .map((leg) => group.find((r) => r.session.tool === leg.tool && r.session.sessionId === leg.sessionId))
       .filter((r): r is Row => r !== undefined);
-    for (const row of [...ordered, ...group.filter((r) => !ordered.includes(r))]) {
+    const chain = [...ordered, ...group.filter((r) => !ordered.includes(r))];
+    for (const [i, row] of chain.entries()) {
       const leg = run.legs.find((l) => l.tool === row.session.tool && l.sessionId === row.session.sessionId);
-      out(line(row, dim(leg?.seededFrom ? `written by baton from ${leg.seededFrom.tool}` : 'you started this one')));
+      // No "from <tool>" on a carried session: the step above it says which tool it came
+      // from, which is the whole reason the steps are numbered.
+      out(line(row, dim(leg?.seededFrom ? 'written by baton' : 'you started it'), i + 1));
     }
   }
 
   if (loose.length > 0) {
     out('');
-    out(dim('not part of any run yet'));
+    out(dim('not part of any task yet'));
     // The opening turn, not a label. These rows have no run title above them, so
     // without it the line is a tool name and eight characters of hex — which is the id
     // the tool's own --resume takes, and tells you nothing about which conversation it is.
-    for (const row of loose) {
+    // Capped, because these are the least useful rows in the listing and there is no
+    // bound on how many there are: eight of them pushed every run off a real screen.
+    const newestFirst = [...loose].sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt));
+    const shown = all ? newestFirst : newestFirst.slice(0, LOOSE_SHOWN);
+    for (const row of shown) {
       // Blank would read as a failure. A session with nothing typed in it is either
       // brand new or one baton wrote and nobody has continued yet.
       out(line(row, dim(row.session.preview ? `“${row.session.preview}”` : '(nothing typed in it yet)')));
     }
+    const hidden = newestFirst.length - shown.length;
+    if (hidden > 0) out(dim(`       …and ${hidden} older. Show every one: ${bold('baton ls --all')}`));
   }
 
   out('');
   const active = rows.find((r) => r.active)!;
   const other = TOOLS.find((t) => t !== active.session.tool)!;
-  out(`${dim('*')} is the session a bare command acts on.`);
+  out(
+    `${bold('→')} ${dim(`is the session a bare command acts on${isLive(active.session, here) ? ', and the one you are typing in' : ''}.`)}`,
+  );
   if (groups.some((g) => g.length > 1)) {
     // The reassurance worth printing, because the grouping prompts the question:
     // no, handing back and forth does not keep adding sessions.
-    out(dim('Sessions under one run are one task — handing over moves between them, never starting a third.'));
+    out(
+      dim(
+        '1 2 3 … is the order one task moved between tools. Handing over moves along the chain, never starting a third.',
+      ),
+    );
   }
 
   /**
@@ -196,9 +267,9 @@ function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, stri
   out('');
   out('Next:');
   const rows_: [string, string][] = [
-    [`baton ${other}${wouldRefuse ? ' --fresh' : ''}`, `carry the ${bold('*')} task into ${other} and open it there`],
-    [`baton -s <id> ${other}`, 'carry one of the other sessions instead'],
-    ['baton show', `the ${bold('*')} task, with full ids and how to resume each one`],
+    [`baton ${other}${wouldRefuse ? ' --fresh' : ''}`, `carry the ${bold('→')} task into ${other} and open it there`],
+    [`baton -s <session id> ${other}`, 'carry one of the other sessions instead — paste any id above'],
+    ['baton show', `the ${bold('→')} task in full: what it is, what was decided, what did not work`],
   ];
   const width = Math.max(...rows_.map(([cmd]) => cmd.length));
   for (const [cmd, why] of rows_) out(`  ${bold(cmd.padEnd(width))}   ${dim(why)}`);
@@ -211,14 +282,14 @@ function newest(group: readonly Row[]): string {
 function printHandoff(h: Handoff, tool: Tool, launched: boolean): void {
   // One sentence that says what happened, in the order it happened: where it came from,
   // where it went, and whether that is a session you already had.
-  const from = h.from ? `${h.from.tool} ${h.from.sessionId.slice(0, 8)}` : 'this run';
+  const from = h.from ? `${h.from.tool} ${h.from.sessionId}` : 'this task';
   if (h.to === null) {
     // Nothing was written into the tool. Say that plainly rather than implying a session
     // exists: it does not until the tool makes one.
     out(`Ready to carry ${from} into ${bold(tool)}.`);
     out(dim(`  ${tool} takes the handoff as a prompt, so it writes the session itself.`));
   } else {
-    const to = `${bold(h.to.tool)} ${h.to.sessionId.slice(0, 8)}`;
+    const to = `${bold(h.to.tool)} ${h.to.sessionId}`;
     const target = h.to.tool;
     out(
       h.mode === 'continue'
@@ -331,15 +402,18 @@ async function resolveRun(ctx: Context, g: Globals, named?: string) {
     // List what could have been named, which is runs *and* sessions. The previous
     // message suggested naming a session id to someone who had just named one.
     const runs = (await ctx.store.forCwd(ctx.cwd)).map((r) => shortId(r.id));
-    const sessions = (await survey(ctx)).map((r) => r.session.sessionId.slice(0, 8));
+    // Whole ids, one per line: this message exists to be copied from — it is shown
+    // exactly when what was typed did not match, so a truncated candidate repeats the
+    // problem, and all of them on one line is unreadable.
+    const sessions = await survey(ctx);
     const parts = [
-      runs.length > 0 ? `runs: ${runs.join(', ')}` : '',
-      sessions.length > 0 ? `sessions: ${sessions.join(', ')}` : '',
+      runs.length > 0 ? `tasks: ${runs.join(', ')}` : '',
+      sessions.length > 0 ? `sessions, newest first:\n${nameSessions(sessions)}` : '',
     ].filter(Boolean);
     throw new Error(
       parts.length === 0
         ? `nothing matches ${want} — there are no sessions in ${ctx.cwd}`
-        : `nothing matches ${want} in ${ctx.cwd}. Here are the ${parts.join('; ')}`,
+        : `nothing matches ${want} in ${ctx.cwd}.\n${parts.join('\n')}`,
     );
   }
   const result = await sync(ctx, g.session ? { session: g.session } : undefined);
@@ -373,7 +447,8 @@ export async function main(argv: readonly string[]): Promise<void> {
     .command('ls', { isDefault: true })
     .aliases(['status', 'st'])
     .description('show every session in this directory, grouped by the task each belongs to')
-    .action(async () => {
+    .option('--all', 'list every session that is not part of a task yet, not just the recent few')
+    .action(async (opts: { all?: boolean }) => {
       const ctx = contextFrom(program.opts());
       const rows = await survey(ctx);
       // One small ledger read per run, so the heading can show the task rather than
@@ -381,9 +456,12 @@ export async function main(argv: readonly string[]): Promise<void> {
       const titles = new Map<string, string>();
       for (const row of rows) {
         if (!row.run || titles.has(row.run.id)) continue;
-        titles.set(row.run.id, titleOf(row.run, await ctx.store.readLedger(row.run)));
+        const title = titleOf(row.run, await ctx.store.readLedger(row.run));
+        // No entry rather than a blank one: printSurvey has a better fallback than a
+        // title baton rejected, and `??` only reaches it for a missing key.
+        if (title) titles.set(row.run.id, title);
       }
-      printSurvey(rows, ctx.cwd, titles);
+      printSurvey(rows, ctx.cwd, titles, opts.all === true);
     });
 
   for (const tool of TOOLS) {
@@ -465,16 +543,17 @@ export async function main(argv: readonly string[]): Promise<void> {
             return;
           }
           if (!(err instanceof AlreadyThere)) throw err;
-          out(`The session here is already ${tool} (${err.session.sessionId.slice(0, 8)}). Nothing to hand over.`);
-          out(dim(`Resume it with: ${ctx.adapters[tool].resumeCommand(err.session).bin} --resume …`));
-          out(dim('Or use --fresh to start a new session carrying this run.'));
+          out(`The session here is already ${tool}. Nothing to hand over.`);
+          const resume = ctx.adapters[tool].resumeCommand(err.session);
+          out(dim(`Resume it with: ${bold(`${resume.bin} ${resume.args.join(' ')}`)}`));
+          out(dim('Or use --fresh to start a new session carrying this task.'));
         }
       });
   }
 
   program
     .command('note <text>')
-    .description('add something to the run’s ledger by hand')
+    .description('add something to the task’s ledger by hand')
     .option(
       '-k, --kind <kind>',
       // Generated from the enum the value is validated against, so the help cannot drift
@@ -507,7 +586,7 @@ export async function main(argv: readonly string[]): Promise<void> {
           },
         ]);
       });
-      out(`Noted on run ${shortId(run.id)} as ${kind}.`);
+      out(`Noted on task ${shortId(run.id)} as ${kind}.`);
     });
 
   program
@@ -517,28 +596,30 @@ export async function main(argv: readonly string[]): Promise<void> {
     .action(async (id: string | undefined) => {
       const ctx = contextFrom(program.opts());
       const run = await resolveRun(ctx, program.opts(), id);
-      out(bold(titleOf(run, await ctx.store.readLedger(run))));
+      // The same fallback the listing uses, for the same reason — and so the two views
+      // never disagree about what a task is called. They did: `status` showed a task's
+      // latest turn while `show` called the same task untitled.
+      const title = titleOf(run, await ctx.store.readLedger(run)) ?? (await previewOf(ctx, run));
+      out(title ? bold(title) : dim('(untitled — name it with `baton note -k goal "…"`)'));
       out(
         dim(
-          `run ${shortId(run.id)} · ${run.legs.length} session${run.legs.length === 1 ? '' : 's'} · ${run.committed.events} events held`,
+          `task ${shortId(run.id)} · ${run.legs.length} session${run.legs.length === 1 ? '' : 's'} · ${run.committed.events} events held`,
         ),
       );
       /**
        * The chain, in the order it happened, with the full id and the command that
        * resumes it in its own tool.
        *
-       * The full id lives here rather than in the listing because it costs 28 columns a
-       * row, and in an 80- or 100-column terminal that is paid for out of the preview —
-       * the column that tells you which conversation a line is. It has to live
-       * *somewhere*, though, because neither tool takes a prefix: `claude --resume
-       * 48d4c820` says "is not a UUID", and `codex resume 01a1ec93` does something
-       * worse — it starts a brand new session and says nothing. Printing eight
-       * characters with no way to reach the other twenty-eight is how someone ends up
-       * in an empty session wondering where their work went.
+       * The id is whole here and in the listing. Neither tool takes a prefix of its
+       * own: `claude --resume 48d4c820` says "is not a UUID", and `codex resume
+       * 01a1ec93` does something worse — it starts a brand new session and says
+       * nothing, which is how someone ends up in an empty window wondering where their
+       * work went. What this view adds is the exact command, so there is nothing left
+       * to assemble.
        */
       for (const [i, leg] of run.legs.entries()) {
         const last = i === run.legs.length - 1;
-        const role = leg.seededFrom ? `written by baton from ${leg.seededFrom.tool}` : 'you started this one';
+        const role = leg.seededFrom ? `written by baton from ${leg.seededFrom.tool}` : 'you started it';
         const { bin, args } = ctx.adapters[leg.tool].resumeCommand({
           tool: leg.tool,
           sessionId: leg.sessionId,
@@ -623,7 +704,7 @@ export async function main(argv: readonly string[]): Promise<void> {
       const yours = run.legs.filter((l) => !l.seededFrom);
 
       if (!opts.yes) {
-        out(`Would delete run ${shortId(run.id)}: ${run.title}`);
+        out(`Would delete task ${shortId(run.id)}: ${run.title}`);
         out(`  ${run.committed.events} events, its ledger, and its redaction key`);
         if (opts.sessions) {
           out(`  ${mine.length} session file${mine.length === 1 ? '' : 's'} baton wrote`);
@@ -643,7 +724,7 @@ export async function main(argv: readonly string[]): Promise<void> {
         for (const leg of mine) await fs.rm(leg.path, { force: true });
       }
       await ctx.store.remove(run.id);
-      out(`Forgot run ${shortId(run.id)}.`);
+      out(`Forgot task ${shortId(run.id)}.`);
     });
 
   program

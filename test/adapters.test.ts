@@ -292,6 +292,24 @@ describe('the one-line preview', () => {
     expect(ascii).toHaveLength(20);
     expect(ascii.endsWith('…')).toBe(true);
   });
+
+  it('ends a clipped line at a word, not in the middle of one', () => {
+    // "…only greeted the assistant and asked what it can do, in C" was a real title.
+    // The fragment reads as corrupted data rather than as a sentence that continues.
+    const full = 'No task has been defined yet. The user only greeted the assistant and asked what';
+    const cut = summarise(full, 64);
+    expect(cut.endsWith('…')).toBe(true);
+    const body = cut.slice(0, -1);
+    // The property, stated as what it is: the clip lands where the original has a
+    // space, so no word is cut in half.
+    expect(full.startsWith(body)).toBe(true);
+    expect(full[body.length]).toBe(' ');
+    expect(cut).not.toContain('assista…');
+
+    // Chinese has no spaces, so there is nothing to back off to and the line is kept.
+    const cjk = summarise('我希望我使用的时候里面的信息非常清晰一眼就看懂啊可以直接把完整的显示出来', 20);
+    expect([...cjk].length).toBeGreaterThan(5);
+  });
 });
 
 describe('injected envelopes', () => {

@@ -182,6 +182,41 @@ describe('handing over', () => {
     expect(titleOf(run, [])).toBe(run.title);
   });
 
+  it('refuses a title that is a handoff document, whoever wrote it', async () => {
+    // Three of five runs in a real listing were named this way, from three sources: a
+    // questionnaire answer, the questionnaire itself, and the handoff document of the
+    // tool baton replaced. A title is decided once and persisted, so fixing the rule
+    // that produced it repairs nothing already stored — it has to be refused on the way
+    // out, not only on the way in.
+    await fs.mkdir(claudeDir(), { recursive: true });
+    await fs.writeFile(
+      path.join(claudeDir(), 'c1.jsonl'),
+      jsonl([cUser('a real first turn', { cwd, sessionId: 'c1', uuid: 'u1' })]),
+    );
+    const run = (await sync(ctx))!.run;
+
+    for (const bad of [
+      'You are handing this task to a different coding agent to continue',
+      '[wormhole handoff] You are Claude Code, continuing work started in Codex.',
+      '<!-- baton:carried -->\n# Carried over',
+      '<system-reminder>do the thing</system-reminder>',
+    ]) {
+      expect(titleOf({ ...run, title: bad }, []), bad.slice(0, 24)).toBeNull();
+      // And a real goal still wins over a stored title that is a handoff document.
+      const goal = [
+        {
+          id: 'e1',
+          at: '2026-12-03T00:00:00Z',
+          by: 'codex' as const,
+          kind: 'goal' as const,
+          subject: 'the task',
+          text: 'drop the namespace from a project file object key',
+        },
+      ];
+      expect(titleOf({ ...run, title: bad }, goal)).toBe('drop the namespace from a project file object key');
+    }
+  });
+
   it('falls back to the directory when nothing was typed', async () => {
     await fs.mkdir(claudeDir(), { recursive: true });
     await fs.writeFile(path.join(claudeDir(), 'c1.jsonl'), jsonl([cUser('', { cwd, sessionId: 'c1', uuid: 'z' })]));

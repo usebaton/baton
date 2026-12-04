@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { ClaudeAdapter } from './adapters/claude.js';
+import { ClaudeAdapter, summarise } from './adapters/claude.js';
 import { CodexAdapter } from './adapters/codex.js';
 import { isLive, liveSession } from './adapters/live.js';
-import { MARK, type Adapter, type Session } from './adapters/types.js';
+import { type Adapter, MARK, type Session, isHandoffText } from './adapters/types.js';
 import { collectChecks } from './handoff/checks.js';
 import { type Git, gitInfo } from './handoff/git.js';
 import { isHandoffAnswer } from './ledger/ask.js';
@@ -52,6 +52,23 @@ export interface Row {
  * how the work actually happens. A directory-level view has to pick one of them and is
  * wrong for every other terminal you have open.
  */
+/**
+ * The sessions here, as a list you can copy one line out of.
+ *
+ * Printed whole and one per line, capped. A single line of fifteen full uuids is
+ * technically the same information and unreadable — which is how the first attempt at
+ * "print the id whole" came out.
+ */
+export function nameSessions(
+  rows: readonly { session: { tool: Tool; sessionId: string; updatedAt: string } }[],
+): string {
+  const newest = [...rows].sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt));
+  const lines = newest.slice(0, 3).map((r) => `  ${r.session.tool.padEnd(6)}  ${r.session.sessionId}`);
+  const rest = newest.length - lines.length;
+  if (rest > 0) lines.push(`  …and ${rest} more — see \`baton ls\``);
+  return lines.join('\n');
+}
+
 export async function survey(ctx: Context): Promise<Row[]> {
   // Adopt first, so the listing can group a session a prompt handoff produced with the
   // task it belongs to. This is the one mutation a listing performs, and it only ever
@@ -82,11 +99,11 @@ export async function pick(ctx: Context, want?: { tool?: Tool; session?: string 
     // Name what is here. The id was almost certainly copied out of `baton status`, so
     // either it is for another directory or it has a typo, and both are one glance away
     // from being obvious once the actual ids are on screen.
-    const here = (await survey(ctx)).map((r) => `${r.session.tool} ${r.session.sessionId.slice(0, 8)}`);
+    const here = await survey(ctx);
     throw new Error(
       here.length === 0
         ? `no session ${want.session} in ${ctx.cwd}, which has no sessions at all`
-        : `no session ${want.session} in ${ctx.cwd}. Sessions here: ${here.join(', ')}`,
+        : `no session ${want.session} in ${ctx.cwd}. Sessions here, newest first:\n${nameSessions(here)}`,
     );
   }
   const rows = await survey(ctx);
@@ -240,7 +257,6 @@ export async function adoptPending(ctx: Context, runId: string): Promise<Tool[]>
   return adopted;
 }
 
-
 function legId(s: Session): string {
   return `${s.tool}:${s.sessionId}`;
 }
@@ -278,9 +294,15 @@ async function titleFor(ctx: Context, session: Session): Promise<string> {
  * was named after. The goal is the only one of the two that is about the task rather
  * than about whatever was being said when baton first saw the session.
  */
-export function titleOf(run: Run, entries: readonly LedgerEntry[]): string {
+export function titleOf(run: Run, entries: readonly LedgerEntry[]): string | null {
   const goal = liveEntries(entries).find((e) => e.kind === 'goal');
-  return goal ? goal.text.replace(/\s+/g, ' ').trim().slice(0, 96) : run.title;
+  for (const candidate of [goal?.text, run.title]) {
+    const t = candidate?.replace(/\s+/g, ' ').trim();
+    // A title taken from a handoff document is wrong and persisted, so it has to be
+    // rejected at the point of display rather than only at the point of creation.
+    if (t && !isHandoffText(t)) return summarise(t, 64);
+  }
+  return null;
 }
 
 /** Re-derive the facts in the ledger: git state, files in play, the last test run. */
@@ -424,7 +446,7 @@ export class AlreadyThere extends Error {
 export class SessionLive extends Error {
   constructor(readonly session: Session) {
     super(
-      `${session.tool} session ${session.sessionId.slice(0, 8)} is the one you are running in; appending to it would interleave two writers. Use --fresh to carry this task into a new ${session.tool} session instead.`,
+      `${session.tool} session ${session.sessionId} is the one you are running in; appending to it would interleave two writers. Use --fresh to carry this task into a new ${session.tool} session instead.`,
     );
     this.name = 'SessionLive';
   }

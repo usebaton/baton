@@ -15,7 +15,15 @@ import {
 } from '../store/paths.js';
 import { Cwd } from './cwd.js';
 import { stripInjected } from './injected.js';
-import { type Adapter, MARK, type ReadResult, type Session, type WriteContext, isCarried } from './types.js';
+import {
+  type Adapter,
+  MARK,
+  type ReadResult,
+  type Session,
+  type WriteContext,
+  isCarried,
+  isHandoffText,
+} from './types.js';
 
 /**
  * Claude Code keeps one JSONL file per session under a directory named after the working
@@ -454,11 +462,27 @@ export function summarise(text: string, columns = 56): string {
   let out = '';
   for (const ch of t) {
     const w = wide(ch) ? 2 : 1;
-    if (used + w > columns - 1) return `${out}…`;
+    if (used + w > columns - 1) return `${trimToWord(out)}…`;
     used += w;
     out += ch;
   }
   return out;
+}
+
+/**
+ * Back off to the last word boundary, so a clipped line does not end mid-word.
+ *
+ * "…only greeted the assistant and asked what it can do, in C" was a real title. The
+ * fragment reads as corrupted data rather than as a sentence that continues, which costs
+ * more attention than the two or three words it saves.
+ *
+ * Only when there is a boundary late enough to be worth it: Chinese has no spaces, and
+ * backing a 60-column Chinese line off to its last space would throw away the line.
+ */
+function trimToWord(s: string): string {
+  const cut = s.replace(/[\s,;:.!?]+$/, '');
+  const space = cut.lastIndexOf(' ');
+  return space > cut.length * 0.6 ? cut.slice(0, space) : cut;
 }
 
 /** Whether a character takes two columns: CJK, kana, hangul, and fullwidth forms. */
@@ -479,6 +503,12 @@ function wide(ch: string): boolean {
 /**
  * The last thing you typed, found by walking back from the end of the file.
  *
+ * Rejected by `isHandoffText`, not `isCarried`: this is the fallback a run heading uses
+ * when its stored title turns out to be a handoff document, so a preview that is *also*
+ * a handoff document — the old tool's, in the session that proved this — just moves the
+ * same unreadable line one place to the left. Import keeps the narrower test, because
+ * dropping another tool's document loses context rather than only mislabelling it.
+ *
  * The window grows rather than being one large read, because the common case is that
  * your last turn is within a few kilobytes of the end, and the uncommon case — a tail
  * made entirely of one enormous tool result — should not make every listing pay for it.
@@ -498,7 +528,7 @@ async function latestTurn(file: string): Promise<string | undefined> {
       // A tool result arrives as a user record and is not something you said.
       if (Array.isArray(content) && content.some((b) => (b as Block)?.type === 'tool_result')) continue;
       const text = stripInjected(textOf(content));
-      if (text && !isCarried(text)) return summarise(text);
+      if (text && !isHandoffText(text)) return summarise(text);
     }
     // The whole file was inside that window, so a wider one holds nothing new.
     if ((await sizeOf(file)) <= budget) break;
