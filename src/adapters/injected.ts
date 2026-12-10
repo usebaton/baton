@@ -27,6 +27,19 @@ const ENVELOPES: readonly RegExp[] = [
 ];
 
 /**
+ * Wrappers whose *tags* are the tool's but whose contents are yours.
+ *
+ * Claude Code folds a long paste into `<pasted_content id="5547">…</pasted_content
+ * id="5547">`. The text inside is exactly what you pasted, so the envelope rule — drop
+ * the whole block — would throw away the message. Only the tags go.
+ *
+ * Both tags are matched loosely because the closing one is not well-formed: it carries
+ * the attribute too, so `</pasted_content>` never matches it. Taken from a real session
+ * rather than from a format document.
+ */
+const WRAPPERS: readonly RegExp[] = [/<\/?pasted_(?:content|text)\b[^>]*>/gi];
+
+/**
  * The heading a tool puts above an injected instructions file.
  *
  * The trailing clause is not optional decoration. Codex writes bare
@@ -41,6 +54,9 @@ const HEADINGS = /^#{1,3}\s*(?:AGENTS|CLAUDE|GEMINI)\.md instructions\b.*$/gim;
 export function stripInjected(text: string): string {
   let out = text;
   for (const re of ENVELOPES) out = out.replace(re, '');
+  // After the envelopes, so a wrapper nested inside one goes with it rather than being
+  // unwrapped into text that then survives.
+  for (const re of WRAPPERS) out = out.replace(re, '');
   out = out.replace(HEADINGS, '');
   return out.trim();
 }

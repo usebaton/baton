@@ -6,6 +6,16 @@ import { encodeCwd } from '../src/adapters/claude.js';
 import { main, withDefaultCommand } from '../src/cli.js';
 import { cAssistant, cCall, cResult, cUser, jsonl } from './fixtures/native.js';
 
+/**
+ * The task headings of a listing.
+ *
+ * A heading is the only line that ends in an age, which is a stabler handle than the
+ * word "task": that also appears in the command block underneath.
+ */
+const headingsOf = (text: string) => text.split('\n').filter((l) => /· \d+\w* ago$/.test(l));
+/** The session rows: indented, tool first. */
+const rowsOf = (text: string) => text.split('\n').filter((l) => /^ {4,}\d? ?(claude|codex) /.test(l));
+
 const TOOLS = new Set(['claude', 'codex']);
 const isTool = (s: string) => TOOLS.has(s);
 const rewrite = (...args: string[]) => withDefaultCommand(['node', 'baton', ...args], isTool).slice(2);
@@ -161,11 +171,11 @@ describe('the commands, run for real', () => {
     expect(text).toContain('1 session in');
     expect(text).toContain('claude');
     expect(text).toContain('c1');
-    expect(text).toContain('not part of any task yet');
+    expect(text).toContain('not tracked yet');
     // Commands as a column, ready to paste, one clause of why each.
-    expect(text).toContain('Next:');
     expect(text).toMatch(/baton codex\s+carry the . task into codex and open it there/);
-    expect(text).toMatch(/baton -s <session id> codex\s+carry one of the other sessions instead/);
+    // One session here, so there is no "carry a different one" to offer.
+    expect(text).not.toContain('baton -s <session id>');
   });
 
   it('answers to status and st, which is what people type', async () => {
@@ -184,29 +194,47 @@ describe('the commands, run for real', () => {
     await run('-s', 'taskB', 'codex', '--no-ask', '--no-launch');
 
     const text = await run('status');
-    const headings = text.split('\n').filter((l) => l.startsWith('task ')).length;
-    expect(headings, 'one heading per task').toBe(2);
-
-    const blocks = text.split(/^task /m).slice(1);
-    expect(blocks).toHaveLength(2);
-    for (const block of blocks) {
-      expect(block).toContain('claude');
-      expect(block).toContain('you started it');
-      // Numbered, because two hex strings under one heading do not say which came first.
-      expect(block, 'the chain is numbered').toMatch(/^ +\S? ?1 +claude/m);
-    }
+    expect(headingsOf(text), 'one heading per task').toHaveLength(2);
+    for (const h of headingsOf(text)) expect(h).toContain('task ');
+    // One session each and nothing to order, so no step numbers.
+    expect(rowsOf(text)).toHaveLength(2);
+    for (const r of rowsOf(text)) expect(r).toMatch(/^ {6}claude /);
   });
 
-  it('puts a session baton has never seen under its own heading', async () => {
+  it('shows a session baton has never seen as a task of one, in the same order', async () => {
+    // It used to have its own section below every task, which broke the one thing the
+    // ordering promised: a session touched eighteen hours ago sat under tasks last
+    // touched six days ago, and the → marker — which follows recency — landed inside a
+    // section headed "not part of any task yet".
     await seed('tracked');
     await run('-s', 'tracked', 'codex', '--no-ask', '--no-launch');
+    await new Promise((r) => setTimeout(r, 10));
     await seed('never-seen');
 
     const text = await run('status');
-    expect(text).toContain('not part of any task yet');
-    const loose = text.slice(text.indexOf('not part of any task yet'));
-    expect(loose).toContain('never-seen');
-    expect(loose).not.toContain('tracked');
+    expect(text).toContain('not tracked yet');
+    expect(text).not.toContain('not part of any task yet');
+
+    const headings = headingsOf(text);
+    expect(headings).toHaveLength(2);
+    expect(headings[0], 'the newest comes first, tracked or not').toContain('not tracked yet');
+    expect(headings[1]).toContain('task ');
+  });
+
+  it('puts the task a bare command acts on at the top', async () => {
+    // The defect this replaced: → pointed at a row in the last section of the listing,
+    // under a heading saying it was not part of any task. Whatever a bare command acts
+    // on is the first thing on the screen.
+    await seed('old');
+    await run('-s', 'old', 'codex', '--no-ask', '--no-launch');
+    await new Promise((r) => setTimeout(r, 10));
+    await seed('newest');
+
+    const text = await run('status');
+    const headings = headingsOf(text);
+    expect(headings[0], 'the marked task is the first one listed').toMatch(/^→ /);
+    expect(headings[0]).toContain('not tracked yet');
+    for (const h of headings.slice(1)) expect(h).not.toMatch(/^→/);
   });
 
   it('shows the chain with the full id and the command that resumes it', async () => {
@@ -220,19 +248,18 @@ describe('the commands, run for real', () => {
     expect(text).toContain('claude --resume c1');
   });
 
-  it('caps the sessions it has never seen, and shows them all on request', async () => {
-    // Every session in the directory baton has not been asked about lands here, and on
-    // a machine you work on that is most of them: eight pushed every task off a real
-    // screen, which is what made the listing unreadable.
-    for (let i = 0; i < 8; i++) await seed(`loose-${i}`);
+  it('shows a few tasks and counts the rest, with --all to lift it', async () => {
+    // A real directory had twenty-three sessions and the listing printed every one:
+    // thirty-five lines, with the session actually being worked on at line twenty-two.
+    for (let i = 0; i < 8; i++) await seed(`s-${i}`);
     const text = await run('status');
-    const listed = text.split('\n').filter((l) => l.includes('loose-'));
-    expect(listed).toHaveLength(5);
-    expect(text).toMatch(/…and 3 older\. Show every one: +baton ls --all/);
+    expect(headingsOf(text), 'four tasks shown').toHaveLength(4);
+    expect(rowsOf(text)).toHaveLength(4);
+    expect(text).toMatch(/…and 4 more sessions\. Show every one: +baton ls --all/);
 
     const all = await run('status', '--all');
-    expect(all.split('\n').filter((l) => l.includes('loose-'))).toHaveLength(8);
-    expect(all).not.toContain('older. Show every one');
+    expect(headingsOf(all)).toHaveLength(8);
+    expect(all).not.toContain('more sessions. Show every one');
   });
 
   it('prints the whole session id, because that is what the command below it takes', async () => {
@@ -242,6 +269,8 @@ describe('the commands, run for real', () => {
     // thing and means another is fixed by printing the whole thing.
     const id = 'c1e7a4f0-1111-4222-8333-444455556666';
     await seed(id);
+    // A second one, so there is in fact a different session to offer.
+    await seed('c2e7a4f0-2222-4333-8444-555566667777');
     const text = await run('status');
     expect(text).toContain(id);
     expect(text).toContain('paste any id above');
@@ -318,7 +347,7 @@ describe('the commands, run for real', () => {
 
     expect(await run('forget', '--yes')).toContain('Forgot task');
     const after = await run();
-    expect(after).toContain('not part of any task yet');
+    expect(after).toContain('not tracked yet');
   });
 
   it('reports a clean store, and repairs a loose mode when asked', async () => {

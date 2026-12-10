@@ -485,6 +485,19 @@ function trimToWord(s: string): string {
   return space > cut.length * 0.6 ? cut.slice(0, space) : cut;
 }
 
+/**
+ * How many terminal columns a string occupies.
+ *
+ * `String.length` is the wrong measure for any column a title goes in: a Chinese title
+ * padded by character count is twice as wide as the gap it was padded to, and every
+ * column to its right loses its alignment.
+ */
+export function columnsOf(text: string): number {
+  let n = 0;
+  for (const ch of text) n += wide(ch) ? 2 : 1;
+  return n;
+}
+
 /** Whether a character takes two columns: CJK, kana, hangul, and fullwidth forms. */
 function wide(ch: string): boolean {
   const c = ch.codePointAt(0) ?? 0;

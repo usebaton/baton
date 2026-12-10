@@ -126,12 +126,13 @@ describe('ls / status / st', () => {
     expect(await run('st')).toBe(a);
   });
 
-  it('--all lifts the cap on sessions baton has never seen', async () => {
+  it('--all lifts the cap on how many tasks are listed', async () => {
     for (let i = 0; i < 7; i++) await seed(`s${i}`);
     const capped = await run('ls');
     const all = await run('ls', '--all');
-    expect(capped.split('\n').filter((l) => /\bs\d-/.test(l) || /\bs\d\b/.test(l))).toHaveLength(5);
-    expect(all.split('\n').filter((l) => /\bs\d-/.test(l) || /\bs\d\b/.test(l))).toHaveLength(7);
+    const count = (t: string) => t.split('\n').filter((l) => /^ {4,}\d? ?(claude|codex) /.test(l)).length;
+    expect(count(capped)).toBe(4);
+    expect(count(all)).toBe(7);
     expect(all.length).toBeGreaterThan(capped.length);
   });
 });

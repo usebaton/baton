@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { Command } from 'commander';
+import { columnsOf, summarise } from './adapters/claude.js';
 import { doctor, prune } from './doctor.js';
 import {
   AlreadyThere,
@@ -115,15 +116,6 @@ function size(bytes: number): string {
  * work out yourself.
  */
 /**
- * Loose sessions listed before the rest are summarised.
- *
- * Every Codex and Claude session in the directory that baton has not been asked about
- * shows up here, and on a machine you actually work on that is most of them. Five is
- * about what fits above the runs on one screen.
- */
-const LOOSE_SHOWN = 5;
-
-/**
  * The latest turn of this task's most recently touched session.
  *
  * `show` needs the same title fallback the listing has: without it the two views
@@ -141,7 +133,32 @@ async function previewOf(ctx: Context, run: Run): Promise<string | undefined> {
     .map((s) => s.preview)
     .find(Boolean);
 }
+/**
+ * How many tasks a listing shows before it summarises the rest.
+ *
+ * Not a display preference. A real directory had twenty-three sessions, and the listing
+ * printed every one of them: thirty-five lines, in which the session actually being
+ * worked on was line twenty-two. A cap is what makes the first screen the answer.
+ */
+const TASKS_SHOWN = 4;
 
+/** Columns the task title is clipped and padded to, so the tag and age line up. */
+const TITLE_COLUMNS = 46;
+
+/**
+ * Everything here, newest first, grouped by the task each session belongs to.
+ *
+ * One ordering rule and one kind of group, which is the correction. The listing used to
+ * have two sections — tasks, then "not part of any task yet" — and that split did more
+ * damage than it looks. It broke the ordering, so a session touched eighteen hours ago
+ * sat below tasks last touched six days ago; and because the marker for "what a bare
+ * command acts on" follows recency, the marker landed in the section headed "not part of
+ * any task yet". A listing that points at a row and says both of those things about it
+ * is not a listing anyone can read.
+ *
+ * So an untracked session is shown as what it is: a task of one session that baton has
+ * not been asked about yet. Same heading, same shape, one extra word.
+ */
 function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, string> = new Map(), all = false): void {
   if (rows.length === 0) {
     out(`No Claude Code or Codex sessions for ${cwd}.`);
@@ -149,130 +166,84 @@ function printSurvey(rows: readonly Row[], cwd: string, titles: Map<string, stri
     out(`Start one, then come back: ${bold('claude')} or ${bold('codex')}.`);
     return;
   }
-  const taskCount = new Set(rows.filter((r) => r.run).map((r) => r.run!.id)).size;
-  out(
-    `${rows.length} session${rows.length === 1 ? '' : 's'} in ${cwd}${
-      taskCount > 0 ? ` · ${taskCount} task${taskCount === 1 ? '' : 's'}, newest first` : ''
-    }`,
-  );
 
-  const tracked = new Map<string, Row[]>();
-  const loose: Row[] = [];
+  // Grouped by run; a session baton has never seen is its own group, keyed by itself.
+  const groups = new Map<string, Row[]>();
   for (const row of rows) {
-    if (!row.run) {
-      loose.push(row);
-      continue;
-    }
-    tracked.set(row.run.id, [...(tracked.get(row.run.id) ?? []), row]);
+    const key = row.run ? row.run.id : `loose:${row.session.tool}:${row.session.sessionId}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
   }
+  const ordered = [...groups.values()].sort((a, b) => newest(b).localeCompare(newest(a)));
+  const shown = all ? ordered : ordered.slice(0, TASKS_SHOWN);
+  const hiddenRows = ordered.slice(shown.length).reduce((n, g) => n + g.length, 0);
+
+  out(`${rows.length} session${rows.length === 1 ? '' : 's'} in ${cwd}${dim(' · newest first')}`);
 
   const here = liveSession();
-  /**
-   * One session, with its id in full.
-   *
-   * The id used to be cut to eight characters, which was wrong in a way that only shows
-   * up when you try to use the output: the listing told you to run `baton -s <id> …`,
-   * and eight characters is not what you had to paste. baton does resolve a unique
-   * prefix, so it worked — but a listing that prints one thing and means another is
-   * answered by printing the whole thing, not by explaining the rule.
-   *
-   * `step` is what the eight characters were really being asked to convey. Two hex
-   * strings under one heading do not say which came first; `1` and `2` do, and that is
-   * the question the grouping exists to answer — which Codex session is carrying the
-   * same task as which Claude session, and in which direction.
-   */
-  const line = (row: Row, note = '', step?: number) => {
-    const { session: s } = row;
-    // The marker is on the left, where the eye lands, because its job is to be found
-    // rather than read: it is the session a bare command acts on.
-    const mark = row.active ? bold('→') : ' ';
-    const n = step === undefined ? ' ' : String(step);
-    // Being told which session you are sitting in only earns a column when it is not
-    // the one the marker already points at — which is almost always is.
-    const you = !row.active && isLive(s, here) ? dim('  (you are typing in this one)') : '';
-    return `  ${mark} ${n}  ${s.tool.padEnd(6)}  ${s.sessionId.padEnd(36)}  ${ago(s.updatedAt).padEnd(8)} ${size(s.size).padStart(6)}  ${note}${you}`.trimEnd();
-  };
-
-  // Runs in the order they were last worked on, so the one you are in is at the top.
-  const groups = [...tracked.values()].sort((a, b) => newest(b).localeCompare(newest(a)));
-  for (const group of groups) {
-    const run = group[0]!.run!;
-    out('');
-    // `titles` holds nothing for a run whose stored title is a handoff document, which
-    // is how three of five runs in a real listing were named. The newest session's own
-    // last turn is the better answer: it is what the task is *now*, and it cannot be
-    // baton's writing because the preview skips carried turns.
-    const named = titles.get(run.id) ?? group.map((r) => r.session.preview).find(Boolean);
-    out(`${bold(`task ${shortId(run.id)}`)}  ${named ?? dim('(untitled — name it with `baton note -k goal "…"`)')}`);
+  for (const group of shown) {
+    const run = group[0]!.run;
     // Leg order, not file order: the chain reads top to bottom as it happened.
-    const ordered = run.legs
-      .map((leg) => group.find((r) => r.session.tool === leg.tool && r.session.sessionId === leg.sessionId))
-      .filter((r): r is Row => r !== undefined);
-    const chain = [...ordered, ...group.filter((r) => !ordered.includes(r))];
-    for (const [i, row] of chain.entries()) {
-      const leg = run.legs.find((l) => l.tool === row.session.tool && l.sessionId === row.session.sessionId);
-      // No "from <tool>" on a carried session: the step above it says which tool it came
-      // from, which is the whole reason the steps are numbered.
-      out(line(row, dim(leg?.seededFrom ? 'written by baton' : 'you started it'), i + 1));
-    }
-  }
+    const chain = run
+      ? [
+          ...run.legs
+            .map((leg) => group.find((r) => r.session.tool === leg.tool && r.session.sessionId === leg.sessionId))
+            .filter((r): r is Row => r !== undefined),
+          ...group.filter((r) => !run.legs.some((l) => l.sessionId === r.session.sessionId)),
+        ]
+      : group;
+    const active = group.some((r) => r.active);
 
-  if (loose.length > 0) {
+    // The heading carries the marker, so what a bare command acts on is a property of
+    // the task rather than of a row buried inside it.
+    const named = run ? titles.get(run.id) : undefined;
+    const title = named ?? chain.map((r) => r.session.preview).find(Boolean);
+    const tag = run ? dim(`task ${shortId(run.id)}`) : dim('not tracked yet');
     out('');
-    out(dim('not part of any task yet'));
-    // The opening turn, not a label. These rows have no run title above them, so
-    // without it the line is a tool name and eight characters of hex — which is the id
-    // the tool's own --resume takes, and tells you nothing about which conversation it is.
-    // Capped, because these are the least useful rows in the listing and there is no
-    // bound on how many there are: eight of them pushed every run off a real screen.
-    const newestFirst = [...loose].sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt));
-    const shown = all ? newestFirst : newestFirst.slice(0, LOOSE_SHOWN);
-    for (const row of shown) {
-      // Blank would read as a failure. A session with nothing typed in it is either
-      // brand new or one baton wrote and nobody has continued yet.
-      out(line(row, dim(row.session.preview ? `“${row.session.preview}”` : '(nothing typed in it yet)')));
+    // Padded by display width, not character count, so the tag column lines up under a
+    // Chinese title as well as an English one.
+    const label = summarise(title ?? '(nothing typed in it yet)', TITLE_COLUMNS);
+    const pad = ' '.repeat(Math.max(1, TITLE_COLUMNS - columnsOf(label)));
+    out(`${active ? bold('→') : ' '} ${bold(label)}${pad}${tag} ${dim(`· ${ago(newest(group))}`)}`);
+
+    for (const [i, row] of chain.entries()) {
+      const s = row.session;
+      // The step number only earns its column when there is a handoff to order.
+      const step = chain.length > 1 ? `${i + 1} ` : '  ';
+      const leg = run?.legs.find((l) => l.tool === s.tool && l.sessionId === s.sessionId);
+      const who = leg?.seededFrom ? 'written by baton' : chain.length > 1 ? 'you started it' : '';
+      const you = isLive(s, here) ? bold('  ← you are typing in this one') : '';
+      // The id is dim: it has to be whole and pasteable, but it is the part of the row
+      // you copy rather than the part you read, and at 36 characters across ten rows it
+      // was the loudest thing on the screen.
+      out(
+        `    ${step}${s.tool.padEnd(6)}  ${dim(s.sessionId)}  ${size(s.size).padStart(6)}  ${dim(who)}${you}`.trimEnd(),
+      );
     }
-    const hidden = newestFirst.length - shown.length;
-    if (hidden > 0) out(dim(`       …and ${hidden} older. Show every one: ${bold('baton ls --all')}`));
   }
 
-  out('');
-  const active = rows.find((r) => r.active)!;
-  const other = TOOLS.find((t) => t !== active.session.tool)!;
-  out(
-    `${bold('→')} ${dim(`is the session a bare command acts on${isLive(active.session, here) ? ', and the one you are typing in' : ''}.`)}`,
-  );
-  if (groups.some((g) => g.length > 1)) {
-    // The reassurance worth printing, because the grouping prompts the question:
-    // no, handing back and forth does not keep adding sessions.
+  if (hiddenRows > 0) {
+    out('');
     out(
-      dim(
-        '1 2 3 … is the order one task moved between tools. Handing over moves along the chain, never starting a third.',
-      ),
+      dim(`  …and ${hiddenRows} more session${hiddenRows === 1 ? '' : 's'}. Show every one: ${bold('baton ls --all')}`),
     );
   }
 
-  /**
-   * Commands, not prose.
-   *
-   * What this block replaced was two lines of explanation with the commands embedded in
-   * sentences, which meant reading them to find the thing to type. A column of
-   * ready-to-paste commands with one clause each is read in a glance and needs no
-   * assembly. The `--fresh` is only shown when it is actually needed — when the target
-   * tool's session in this run is the one you are sitting in, so a plain handoff would
-   * be refused — because a flag shown unconditionally gets typed unconditionally.
-   */
+  const active = rows.find((r) => r.active)!;
+  const other = TOOLS.find((t) => t !== active.session.tool)!;
   const target = active.run?.legs.findLast((l) => l.tool === other);
   const wouldRefuse = target !== undefined && isLive({ tool: other, sessionId: target.sessionId }, here);
   out('');
-  out('Next:');
-  const rows_: [string, string][] = [
+  const cmds: [string, string][] = [
     [`baton ${other}${wouldRefuse ? ' --fresh' : ''}`, `carry the ${bold('→')} task into ${other} and open it there`],
-    [`baton -s <session id> ${other}`, 'carry one of the other sessions instead — paste any id above'],
-    ['baton show', `the ${bold('→')} task in full: what it is, what was decided, what did not work`],
+    // Only when there is in fact a different one. With a single session in the
+    // directory this line offered a choice that did not exist.
+    ...(rows.length > 1
+      ? ([[`baton -s <session id> ${other}`, 'carry a different one — paste any id above']] as [string, string][])
+      : []),
+    ['baton show', `what baton knows about the ${bold('→')} task`],
   ];
-  const width = Math.max(...rows_.map(([cmd]) => cmd.length));
-  for (const [cmd, why] of rows_) out(`  ${bold(cmd.padEnd(width))}   ${dim(why)}`);
+  const width = Math.max(...cmds.map(([cmd]) => cmd.length));
+  for (const [cmd, why] of cmds) out(`  ${bold(cmd.padEnd(width))}   ${dim(why)}`);
 }
 
 function newest(group: readonly Row[]): string {
