@@ -61,28 +61,25 @@ baton claude   # hand it back
 
 ```console
 $ baton
-3 sessions in /Users/me/project · 1 task, newest first
+4 sessions in /Users/me/project · newest first
 
-task 6f94c0b  make the lock safe against a suspended holder
-  → 1  claude  a1ddb644-3c7e-4f21-9d08-5b2a71ee0c43  2m ago   151.8M  you started it
-    2  codex   01a216d2-9f26-4208-b05e-019f97b478bc  2d ago     154K  written by baton
+→ now check the CSV export handles an empty range  not tracked yet · 4h ago
+      claude  3b651fb6-0a44-4d19-b8e1-77cf0d5e2b90   48.3M
 
-not part of any task yet
-       claude  3b651fb6-0a44-4d19-b8e1-77cf0d5e2b90  4h ago    48.3M  "now check the CSV export handles an empty range"
+  make the lock safe against a suspended holder    task 6f94c0b · 2d ago
+    1 claude  a1ddb644-3c7e-4f21-9d08-5b2a71ee0c43   151.8M  you started it
+    2 codex   01a216d2-9f26-4208-b05e-019f97b478bc     154K  written by baton
 
-→ is the session a bare command acts on, and the one you are typing in.
-1 2 3 … is the order one task moved between tools. Handing over moves along the chain, never starting a third.
-
-Next:
   baton codex                   carry the → task into codex and open it there
-  baton -s <session id> codex   carry one of the other sessions instead — paste any id above
-  baton show                    the → task in full: what it is, what was decided, what did not work
+  baton -s <session id> codex   carry a different one — paste any id above
+  baton show                    what baton knows about the → task
 ```
 
-The numbers are the order the task moved between tools, so which Codex session is carrying
-the same work as which Claude session is something you read rather than work out. Session ids
-are printed in full because that is what `-s` and the tools' own `--resume` take — paste one
-to act on a session that isn't the `→`.
+Newest first, whether or not baton is tracking it, so the `→` — the task a bare command acts
+on — is always the first thing on the screen. The numbers are the order a task moved between
+tools, so which Codex session carries the same work as which Claude session is something you
+read rather than work out. Ids are whole because that is what `-s` and the tools' own
+`--resume` take. Four tasks, then a count; `baton ls --all` shows every one.
 
 Several terminals in one repo is normal, so sessions are tracked individually and grouped by
 the task they belong to, never folded together by directory.
